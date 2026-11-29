@@ -2,6 +2,7 @@
   "name": "@omnibuf/protoc-gen-omnibuf-es",
   "version": "0.1.15",
   "description": "Protobuf compiler plugin generating TypeScript single-pass encoders, switch decoders, and lazy Opaque<T> views for OmniBuf",
+  "homepage": "https://omnibuf.com/es",
   "type": "module",
   "license": "Apache-2.0",
   "main": "./dist/index.js",

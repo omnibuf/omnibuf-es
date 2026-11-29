@@ -2,6 +2,7 @@
   "name": "@omnibuf/grpc",
   "version": "0.1.15",
   "description": "OmniBuf marshallers and method definitions for @grpc/grpc-js",
+  "homepage": "https://omnibuf.com/es",
   "type": "module",
   "license": "Apache-2.0",
   "publishConfig": {
