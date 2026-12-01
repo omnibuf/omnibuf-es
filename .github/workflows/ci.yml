@@ -50,6 +50,7 @@ jobs:
         uses: jdx/mise-action@v5
         with:
           install: true
+          cache_key_prefix: mise-v1-node-${{ matrix.node-version }}
 
       - name: Verify Node & Go versions
         run: |
