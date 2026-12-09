@@ -56,7 +56,7 @@ importers:
     devDependencies:
       '@connectrpc/connect':
         specifier: ^2.0.2
-        version: 2.3.0(@bufbuild/protobuf@2.17.0)
+        version: 2.3.2(@bufbuild/protobuf@2.17.0)
 
   packages/omnibuf-grpc:
     dependencies:
@@ -106,8 +106,8 @@ packages:
   '@cacheable/utils@2.5.0':
     resolution: {integrity: sha512-buipgOVDkkPXNR5+xBpDw7Zk2n1EvU7qBJCNUcL7rhQ//kfpOXPAvQ511Os0vpLYJ1pZnvudNytkQt2hst3wqA==}
 
-  '@connectrpc/connect@2.3.0':
-    resolution: {integrity: sha512-rjAn8L9KbAZrkwiB8m1qzDsLs74hkYmwwM2iSWuxTPVOTRm/EZw31smKbQqPU50AXqJC5eKKpEnA6Uf/swQOgQ==}
+  '@connectrpc/connect@2.3.2':
+    resolution: {integrity: sha512-xW3AvCokl4BSnf8V5aiucC+W7Z/c1rtc3vIw5kZNVEWt74kt0yRFUtQOHOXvbBH/J7X99jZMyZxYOOvKzOFrHQ==}
     peerDependencies:
       '@bufbuild/protobuf': ^2.7.0
 
@@ -848,7 +848,7 @@ snapshots:
       hashery: 1.5.1
       keyv: 5.6.0
 
-  '@connectrpc/connect@2.3.0(@bufbuild/protobuf@2.17.0)':
+  '@connectrpc/connect@2.3.2(@bufbuild/protobuf@2.17.0)':
     dependencies:
       '@bufbuild/protobuf': 2.17.0
 
