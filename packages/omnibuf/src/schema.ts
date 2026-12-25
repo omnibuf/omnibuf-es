@@ -2036,8 +2036,10 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 function scalarValuesEqual(a: unknown, b: unknown): boolean {
+  if (typeof a === 'number' && typeof b === 'number') {
+    return Object.is(a, b);
+  }
   if (a === b) return true;
-  if (Number.isNaN(a) && Number.isNaN(b)) return true;
   if (
     (typeof a === 'number' || typeof a === 'bigint') &&
     (typeof b === 'number' || typeof b === 'bigint')
@@ -2429,6 +2431,18 @@ function compareMapKeys(keyType: ScalarFieldType, a: unknown, b: unknown): numbe
       const ba = a === true || a === 'true' || a === 1 ? 1 : 0;
       const bb = b === true || b === 'true' || b === 1 ? 1 : 0;
       return ba - bb;
+    }
+    case 'uint32':
+    case 'fixed32': {
+      const na = BigInt.asUintN(32, BigInt(a as string | number | bigint | boolean));
+      const nb = BigInt.asUintN(32, BigInt(b as string | number | bigint | boolean));
+      return na < nb ? -1 : na > nb ? 1 : 0;
+    }
+    case 'uint64':
+    case 'fixed64': {
+      const na = BigInt.asUintN(64, BigInt(a as string | number | bigint | boolean));
+      const nb = BigInt.asUintN(64, BigInt(b as string | number | bigint | boolean));
+      return na < nb ? -1 : na > nb ? 1 : 0;
     }
     default: {
       const na = BigInt(a as string | number | bigint | boolean);

@@ -719,8 +719,9 @@ export class Encoder {
         buf[p++] = t16 & 0xff;
         buf[p++] = (t16 >>> 8) & 0xff;
       }
-      if (v >= -268435456 && v <= 268435455) {
-        const i = v | 0;
+      const t = Math.trunc(v);
+      if (t >= -268435456 && t <= 268435455) {
+        const i = t | 0;
         const iv = ((i << 1) ^ (i >> 31)) >>> 0;
         if (iv <= 127) {
           buf[p++] = (iv << 1) | 1;
@@ -736,7 +737,6 @@ export class Encoder {
           buf[p++] = (w32 >>> 24) & 0xff;
         }
       } else {
-        const t = Math.trunc(v);
         const zz = t >= 0 ? t * 2 : -t * 2 - 1;
         const lo = zz >>> 0;
         const hi = Math.floor(zz / 0x100000000) >>> 0;

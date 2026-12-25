@@ -464,12 +464,18 @@ export function schemaFromProtobufDesc<T extends object = Record<string, unknown
       (f.fieldKind === 'map' &&
         (f.mapKey === ProtoScalarType.STRING ||
           (mapKind === 'scalar' && mapValScalar === ProtoScalarType.STRING)));
+    const isUtf8None = (v: unknown): boolean => v === 3 || v === 'NONE';
+    const isUtf8Verify = (v: unknown): boolean => v === 2 || v === 'VERIFY';
     const fieldUtf8 = f.proto?.options?.features?.utf8Validation;
     const oneofUtf8 = f.oneof?.proto?.options?.features?.utf8Validation;
-    const oneofUtf8None =
-      (oneofUtf8 === 3 || oneofUtf8 === 'NONE') && fieldUtf8 !== 2 && fieldUtf8 !== 'VERIFY';
-    const utf8None =
-      f.utf8Validation === false || fieldUtf8 === 3 || fieldUtf8 === 'NONE' || oneofUtf8None;
+    const msgUtf8 = d.proto?.options?.features?.utf8Validation;
+    const fileUtf8 = d.file?.proto?.options?.features?.utf8Validation;
+    // Resolve inherited utf8_validation: field > oneof > message > file > default (VERIFY)
+    let effectiveUtf8: unknown = fieldUtf8;
+    if (!isUtf8None(effectiveUtf8) && !isUtf8Verify(effectiveUtf8)) effectiveUtf8 = oneofUtf8;
+    if (!isUtf8None(effectiveUtf8) && !isUtf8Verify(effectiveUtf8)) effectiveUtf8 = msgUtf8;
+    if (!isUtf8None(effectiveUtf8) && !isUtf8Verify(effectiveUtf8)) effectiveUtf8 = fileUtf8;
+    const utf8None = f.utf8Validation === false || isUtf8None(effectiveUtf8);
     if (isStringField && utf8None) {
       throw new Error(`omnibuf: editions UTF-8 NONE is not supported (${fieldLabel})`);
     }

@@ -3234,18 +3234,77 @@ export function generateFileCode(
       lines.push('');
     }
 
+    lines.push('  /** @internal */');
+    lines.push('  _isDirty(): boolean {');
+    if (use32Mask) {
+      lines.push('    if (this._dirtyMask !== 0) return true;');
+    } else {
+      lines.push('    if (this._dirtySet !== null && this._dirtySet.size > 0) return true;');
+    }
+    for (const nf of nestedOpaqueFields) {
+      lines.push(`    if (this._opaque_${nf.localName}?._isDirty()) return true;`);
+    }
+    lines.push('    return false;');
+    lines.push('  }');
+    lines.push('');
+
     lines.push('  marshal(options?: $ob.MarshalOptions): globalThis.Uint8Array {');
+    if (nestedOpaqueFields.length > 0) {
+      lines.push(
+        '    let __dirtyNested: globalThis.Map<number, globalThis.Uint8Array> | null = null;',
+      );
+      for (const nf of nestedOpaqueFields) {
+        lines.push(`    if (this._opaque_${nf.localName}?._isDirty()) {`);
+        lines.push('      if (!__dirtyNested) __dirtyNested = new globalThis.Map();');
+        lines.push(
+          `      __dirtyNested.set(${nf.number}, this._opaque_${nf.localName}.marshal());`,
+        );
+        lines.push('    }');
+      }
+    }
     lines.push('    let outBuf: globalThis.Uint8Array;');
     if (use32Mask) {
-      lines.push('    if (this._dirtyMask !== 0) {');
-      lines.push(
-        `      outBuf = $ob.spliceFields(this._raw, this._dirtyMask, ${maxField}, (enc, fnum) => {`,
-      );
+      if (nestedOpaqueFields.length > 0) {
+        lines.push('    let __mask = this._dirtyMask;');
+        lines.push('    if (__dirtyNested) {');
+        lines.push('      for (const __fn of __dirtyNested.keys()) __mask |= (1 << __fn);');
+        lines.push('    }');
+        lines.push('    if (__mask !== 0) {');
+        lines.push(
+          `      outBuf = $ob.spliceFields(this._raw, __mask, ${maxField}, (enc, fnum) => {`,
+        );
+      } else {
+        lines.push('    if (this._dirtyMask !== 0) {');
+        lines.push(
+          `      outBuf = $ob.spliceFields(this._raw, this._dirtyMask, ${maxField}, (enc, fnum) => {`,
+        );
+      }
     } else {
-      lines.push('    if (this._dirtySet !== null && this._dirtySet.size > 0) {');
-      lines.push(
-        `      outBuf = $ob.spliceFields(this._raw, this._dirtySet, ${maxField}, (enc, fnum) => {`,
-      );
+      if (nestedOpaqueFields.length > 0) {
+        lines.push('    let __set = this._dirtySet;');
+        lines.push('    if (__dirtyNested) {');
+        lines.push('      __set = new globalThis.Set(__set ?? undefined);');
+        lines.push('      for (const __fn of __dirtyNested.keys()) __set.add(__fn);');
+        lines.push('    }');
+        lines.push('    if (__set !== null && __set.size > 0) {');
+        lines.push(
+          `      outBuf = $ob.spliceFields(this._raw, __set, ${maxField}, (enc, fnum) => {`,
+        );
+      } else {
+        lines.push('    if (this._dirtySet !== null && this._dirtySet.size > 0) {');
+        lines.push(
+          `      outBuf = $ob.spliceFields(this._raw, this._dirtySet, ${maxField}, (enc, fnum) => {`,
+        );
+      }
+    }
+    if (nestedOpaqueFields.length > 0) {
+      lines.push('        const __nestedBytes = __dirtyNested?.get(fnum);');
+      lines.push('        if (__nestedBytes !== undefined) {');
+      lines.push('          enc.writeTag(fnum, $ob.WireSubMsg);');
+      lines.push('          enc.writeRawVarint(__nestedBytes.length);');
+      lines.push('          enc.writeRaw(__nestedBytes);');
+      lines.push('          return;');
+      lines.push('        }');
     }
     lines.push('        switch (fnum) {');
     for (const f of fields) {

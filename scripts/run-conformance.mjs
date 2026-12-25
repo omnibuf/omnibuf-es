@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const adapterPath = resolve(rootDir, 'packages/omnibuf-node/dist/bin/conformance-es.js');
 // Keep the runner and testdata/conformance_corpus.json on the same upstream revision.
-const upstreamRevision = 'v0.2.11';
+const upstreamRevision = 'v0.2.17';
 const runnerDir = resolve(rootDir, 'bin/conformance', upstreamRevision);
 const localRunner = resolve(runnerDir, 'conformance-runner');
 
