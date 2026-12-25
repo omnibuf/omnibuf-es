@@ -192,6 +192,12 @@ function getOwnProp(obj: Record<string, unknown>, key: string): unknown {
   return desc.get ? desc.get.call(obj) : desc.value;
 }
 
+function getOwnDataProp(obj: Record<string, unknown>, key: string): unknown {
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  if (!desc || !('value' in desc)) return undefined;
+  return desc.value;
+}
+
 function setOwnProp(obj: Record<string, unknown>, key: string, value: unknown): void {
   const desc = Object.getOwnPropertyDescriptor(obj, key);
   if (desc?.set) {
@@ -316,6 +322,11 @@ export interface FieldSpec {
   mapVal?: ScalarFieldType | 'submsg';
   /** Use `bigint` when decoding 64-bit integer fields (`uint64`, `sint64`, `int64`, `fixed64`, `sfixed64`). */
   useBigInt?: boolean;
+  /**
+   * Optional non-zero default value for explicit-presence scalar/enum fields
+   * (e.g. Protobuf Editions `[default = ...]` or closed-enum non-zero first enumerator).
+   */
+  defaultValue?: unknown;
 }
 
 export interface MarshalOptions {
@@ -356,6 +367,8 @@ export interface CompiledField {
   readonly oneof?: string;
   readonly oneofProtoName?: string;
   readonly useBigInt: boolean;
+  readonly hasCustomDefault: boolean;
+  readonly defaultValue?: unknown;
   readonly isProtoKey?: boolean;
   readonly inObjectProto?: boolean;
   readonly altInObjectProto?: boolean;
@@ -532,6 +545,7 @@ export class MessageSchema<
   private readonly byKey = new Map<string, CompiledField>();
   private readonly oneofByName = new Map<string, CompiledOneof>();
   private readonly factory?: () => T;
+  private readonly defaultProto: object | null;
   private readonly precomputedDescMap: PropertyDescriptorMap | null;
   private generatedHooks?: GeneratedCodecHooks<T>;
   private readonly typeNameDesc: PropertyDescriptor;
@@ -591,6 +605,9 @@ export class MessageSchema<
       const oneofProto = spec.oneofProtoName ?? spec.oneof;
       const explicitPresence =
         spec.explicitPresence ?? (effectiveType !== 'submsg' && spec.optional === true);
+      const hasCustomDefault = spec.defaultValue !== undefined;
+      const storedDefaultValue =
+        spec.defaultValue instanceof Uint8Array ? spec.defaultValue.slice() : spec.defaultValue;
 
       const cf: CompiledField = {
         propKey,
@@ -607,6 +624,8 @@ export class MessageSchema<
         oneof: oneofLocal,
         oneofProtoName: oneofProto,
         useBigInt: spec.useBigInt ?? false,
+        hasCustomDefault,
+        defaultValue: storedDefaultValue,
         isProtoKey: propKey === '__proto__',
         inObjectProto: propKey in Object.prototype,
         altInObjectProto: altKey !== undefined && altKey in Object.prototype,
@@ -663,6 +682,48 @@ export class MessageSchema<
     }
     this.denseByNum = dense;
 
+    const customDefaultFields = compiled.filter(
+      (cf) => cf.hasCustomDefault && cf.explicitPresence && !cf.oneof,
+    );
+    if (customDefaultFields.length > 0) {
+      const proto = Object.create(Object.prototype) as Record<string, unknown>;
+      for (const cf of customDefaultFields) {
+        const pk = cf.propKey;
+        if (cf.defaultValue instanceof Uint8Array) {
+          const defBytes = cf.defaultValue;
+          Object.defineProperty(proto, pk, {
+            get() {
+              return defBytes.slice();
+            },
+            set(v: unknown) {
+              if (v === undefined) {
+                delete (this as Record<string, unknown>)[pk];
+              } else {
+                Object.defineProperty(this, pk, {
+                  value: v,
+                  writable: true,
+                  enumerable: true,
+                  configurable: true,
+                });
+              }
+            },
+            enumerable: false,
+            configurable: true,
+          });
+        } else {
+          Object.defineProperty(proto, pk, {
+            value: cf.defaultValue,
+            writable: true,
+            enumerable: false,
+            configurable: true,
+          });
+        }
+      }
+      this.defaultProto = proto;
+    } else {
+      this.defaultProto = null;
+    }
+
     const canUseProtoFastPath =
       !factory &&
       !compiled.some((f) => f.isProtoKey || f.inObjectProto || f.altKey === '__proto__') &&
@@ -714,7 +775,7 @@ export class MessageSchema<
             ) {
               return g.value;
             }
-            return undefined;
+            return f.hasCustomDefault ? cloneCustomDefault(f) : undefined;
           },
           set(this: Record<string, unknown>, v: unknown) {
             if (v === undefined || v === null) {
@@ -749,12 +810,17 @@ export class MessageSchema<
       }
       if (f.altKey) {
         const pk = f.propKey;
+        const hasCustDef = f.hasCustomDefault && f.explicitPresence;
         descMap[f.altKey] = {
           get(this: Record<string, unknown>) {
             return this[pk];
           },
           set(this: Record<string, unknown>, v: unknown) {
-            this[pk] = v;
+            if (hasCustDef && v === undefined) {
+              delete this[pk];
+            } else {
+              this[pk] = v;
+            }
           },
           enumerable: false,
           configurable: true,
@@ -834,7 +900,7 @@ export class MessageSchema<
               ) {
                 return g.value;
               }
-              return undefined;
+              return f.hasCustomDefault ? cloneCustomDefault(f) : undefined;
             },
             set(this: Record<string, unknown>, v: unknown) {
               if (v === undefined || v === null) {
@@ -880,12 +946,15 @@ export class MessageSchema<
       if (f.altKey && !Object.hasOwn(obj, f.altKey)) {
         const pk = f.propKey;
         const isProtoPk = Boolean(f.isProtoKey);
+        const hasCustDef = f.hasCustomDefault && f.explicitPresence;
         Object.defineProperty(obj, f.altKey, {
           get(this: Record<string, unknown>) {
             return isProtoPk ? getOwnProp(this, pk) : this[pk];
           },
           set(this: Record<string, unknown>, v: unknown) {
-            if (isProtoPk) {
+            if (hasCustDef && v === undefined) {
+              delete this[pk];
+            } else if (isProtoPk) {
               setOwnProp(this, pk, v);
             } else {
               this[pk] = v;
@@ -925,7 +994,9 @@ export class MessageSchema<
     }
     const hasGenCreate = Boolean(this.generatedHooks?.create);
     if (!hasGenCreate && this.precomputedDescMap !== null) {
-      const obj: Record<string, unknown> = {};
+      const obj: Record<string, unknown> = this.defaultProto
+        ? (Object.create(this.defaultProto) as Record<string, unknown>)
+        : {};
       let nextCreating: Set<MessageSchema<object>> | undefined;
       if (this.isCyclicOrDeep()) {
         nextCreating = new Set(creatingAncestors);
@@ -936,7 +1007,13 @@ export class MessageSchema<
       }
       for (let i = 0; i < this.nonOneofFields.length; i++) {
         const f = this.nonOneofFields[i]!;
-        obj[f.propKey] = f.explicitPresence ? undefined : defaultFieldValue(f, nextCreating);
+        if (f.explicitPresence) {
+          if (!f.hasCustomDefault) {
+            obj[f.propKey] = undefined;
+          }
+        } else {
+          obj[f.propKey] = defaultFieldValue(f, nextCreating);
+        }
       }
       Object.defineProperties(obj, this.precomputedDescMap);
       if (!init) {
@@ -946,7 +1023,13 @@ export class MessageSchema<
     }
 
     const obj: Record<string, unknown> = (
-      hasGenCreate ? this.generatedHooks!.create!() : this.factory ? this.factory() : {}
+      hasGenCreate
+        ? this.generatedHooks!.create!()
+        : this.factory
+          ? this.factory()
+          : this.defaultProto
+            ? Object.create(this.defaultProto)
+            : {}
     ) as Record<string, unknown>;
     if (!hasGenCreate) {
       this.ensureAccessors(obj);
@@ -961,6 +1044,7 @@ export class MessageSchema<
         const f = this.fields[i]!;
         if (f.oneof) continue;
         if (f.explicitPresence) {
+          if (f.hasCustomDefault) continue;
           if (f.inObjectProto ? !Object.hasOwn(obj, f.propKey) : !(f.propKey in obj)) {
             setFieldOnObj(obj, f, undefined);
           }
@@ -1017,14 +1101,21 @@ export class MessageSchema<
       }
     }
     for (const f of this.fields) {
-      const pVal = f.inObjectProto ? getOwnProp(initRec, f.propKey) : initRec[f.propKey];
+      const checkOwn = f.explicitPresence || Boolean(f.oneof);
+      const pVal = checkOwn
+        ? getOwnDataProp(initRec, f.propKey)
+        : f.inObjectProto
+          ? getOwnProp(initRec, f.propKey)
+          : initRec[f.propKey];
       const initVal =
         pVal !== undefined
           ? pVal
           : f.altKey !== undefined
-            ? f.altInObjectProto
-              ? getOwnProp(initRec, f.altKey)
-              : initRec[f.altKey]
+            ? checkOwn
+              ? getOwnDataProp(initRec, f.altKey)
+              : f.altInObjectProto
+                ? getOwnProp(initRec, f.altKey)
+                : initRec[f.altKey]
             : undefined;
       if (initVal !== undefined) {
         if (f.oneof) {
@@ -1083,7 +1174,17 @@ export class MessageSchema<
       return;
     }
     if (f.explicitPresence) {
-      setFieldOnObj(rec, f, undefined);
+      if (f.hasCustomDefault) {
+        delete rec[f.propKey];
+        if (f.altKey && !f.altInObjectProto && Object.hasOwn(rec, f.altKey)) {
+          const desc = Object.getOwnPropertyDescriptor(rec, f.altKey);
+          if (desc && 'value' in desc) {
+            delete rec[f.altKey];
+          }
+        }
+      } else {
+        setFieldOnObj(rec, f, undefined);
+      }
       return;
     }
     setFieldOnObj(rec, f, defaultFieldValue(f));
@@ -1105,7 +1206,13 @@ export class MessageSchema<
           };
         }
       } else if (f.explicitPresence) {
-        setFieldOnObj(out, f, val === undefined ? undefined : cloneFieldValue(f, val));
+        if (f.hasCustomDefault) {
+          if (val !== undefined) {
+            setFieldOnObj(out, f, cloneFieldValue(f, val));
+          }
+        } else {
+          setFieldOnObj(out, f, val === undefined ? undefined : cloneFieldValue(f, val));
+        }
       } else {
         setFieldOnObj(out, f, cloneFieldValue(f, val));
       }
@@ -1563,6 +1670,9 @@ export class MessageSchema<
     }
     const out: Record<string, unknown> = (target ?? this.create()) as Record<string, unknown>;
     if (target) {
+      if (this.defaultProto && Object.getPrototypeOf(out) === Object.prototype) {
+        Object.setPrototypeOf(out, this.defaultProto);
+      }
       if (this.oneofs.length > 0) {
         this.ensureAccessors(out);
       } else if (!('$typeName' in out)) {
@@ -1586,7 +1696,11 @@ export class MessageSchema<
           }
           if (f.oneof) continue;
           if (f.explicitPresence) {
-            setFieldOnObj(out, f, undefined);
+            if (f.hasCustomDefault) {
+              delete out[f.propKey];
+            } else {
+              setFieldOnObj(out, f, undefined);
+            }
           } else {
             setFieldOnObj(out, f, defaultFieldValue(f, nextCreating));
           }
@@ -1732,6 +1846,14 @@ function getFieldFromMsg(
       }
       return undefined;
     }
+  }
+  if (f.explicitPresence || f.oneof) {
+    const pv = getOwnDataProp(msg, f.propKey);
+    if (pv !== undefined) return pv;
+    if (f.altKey !== undefined) {
+      return getOwnDataProp(msg, f.altKey);
+    }
+    return undefined;
   }
   const v = f.inObjectProto ? getOwnProp(msg, f.propKey) : msg[f.propKey];
   if (v !== undefined) return v;
@@ -1995,6 +2117,9 @@ function fieldValuesEqual(
     const bb = b instanceof Uint8Array ? b : new Uint8Array(0);
     return bytesEqual(ba, bb);
   }
+  if (f.effectiveType === 'float32' || f.effectiveType === 'float64') {
+    return Object.is(a ?? defaultFieldValue(f), b ?? defaultFieldValue(f));
+  }
   return scalarValuesEqual(a ?? defaultFieldValue(f), b ?? defaultFieldValue(f));
 }
 
@@ -2024,11 +2149,16 @@ export function isMessage<T extends Message<string> = Message>(
   );
 }
 
+function cloneCustomDefault(f: CompiledField): unknown {
+  return f.defaultValue instanceof Uint8Array ? f.defaultValue.slice() : f.defaultValue;
+}
+
 function defaultFieldValue(
   f: CompiledField,
   creatingAncestors?: Set<MessageSchema<object>>,
 ): unknown {
-  if (f.explicitPresence) return undefined;
+  if (f.explicitPresence) return f.hasCustomDefault ? cloneCustomDefault(f) : undefined;
+  if (f.hasCustomDefault) return cloneCustomDefault(f);
   if (f.effectiveType.endsWith('[]')) return [];
   if (f.effectiveType === 'map') return {};
   if (f.effectiveType === 'submsg') {

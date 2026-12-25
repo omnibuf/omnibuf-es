@@ -21,9 +21,11 @@ import {
 import {
   DescriptorRegistry,
   clearField,
+  clone,
   create,
   equals,
   fromBinary,
+  mergeFromBinary,
   parseBinaryFileDescriptorSet,
   resolveEditionFile,
   schemaFromProtobufDesc,
@@ -439,7 +441,7 @@ test('editions ignore unset (0 / *_UNKNOWN) child features and allow descriptor 
   assert.equal(decoded.overridden_explicit, undefined);
 });
 
-test('editions consistently reject unsupported versions, CLOSED enums, LEGACY_REQUIRED, UTF-8 NONE, non-zero defaults, and extensions', () => {
+test('editions consistently reject unsupported versions, LEGACY_REQUIRED, UTF-8 NONE, extensions, and extension ranges', () => {
   // 1. Unsupported editions across resolveEditionFile, DescriptorRegistry, and DescMessage
   for (const badEdition of [0, 900, 1003, 9999, 'EDITION_UNSTABLE']) {
     assert.throws(
@@ -483,59 +485,7 @@ test('editions consistently reject unsupported versions, CLOSED enums, LEGACY_RE
     /unsupported protobuf edition/,
   );
 
-  // 2. CLOSED enums: declared and cross-file references (including proto2 enum referenced by Editions)
-  assert.throws(
-    () =>
-      resolveEditionFile({
-        syntax: 'editions',
-        edition: 1000,
-        enumType: [{ name: 'Closed', options: { features: { enumType: 2 } } }],
-      }),
-    /CLOSED/,
-  );
-
-  const crossFileClosedFds = pbCreate(FileDescriptorSetSchema, {
-    file: [
-      {
-        name: 'legacy_p2.proto',
-        package: 'legacy',
-        syntax: 'proto2',
-        enumType: [{ name: 'OldEnum', value: [{ name: 'OLD_ZERO', number: 0 }] }],
-      },
-      {
-        name: 'modern.proto',
-        package: 'modern',
-        syntax: 'editions',
-        edition: Edition.EDITION_2026,
-        dependency: ['legacy_p2.proto'],
-        messageType: [
-          {
-            name: 'Holder',
-            field: [
-              {
-                name: 'old',
-                number: 1,
-                label: FieldDescriptorProto_Label.OPTIONAL,
-                type: FieldDescriptorProto_Type.ENUM,
-                typeName: '.legacy.OldEnum',
-              },
-            ],
-          },
-        ],
-      },
-    ],
-  });
-  const crossFileClosedBytes = pbToBinary(FileDescriptorSetSchema, crossFileClosedFds);
-  assert.throws(
-    () => new DescriptorRegistry(parseBinaryFileDescriptorSet(crossFileClosedBytes)),
-    /CLOSED/,
-  );
-  const crossPbReg = createFileRegistry(
-    pbFromBinary(FileDescriptorSetSchema, crossFileClosedBytes),
-  );
-  assert.throws(() => schemaFromProtobufDesc(crossPbReg.getMessage('modern.Holder')!), /CLOSED/);
-
-  // 3. LEGACY_REQUIRED
+  // 2. LEGACY_REQUIRED
   const reqFds = pbCreate(FileDescriptorSetSchema, {
     file: [
       {
@@ -779,75 +729,45 @@ test('editions consistently reject unsupported versions, CLOSED enums, LEGACY_RE
     );
   }
 
-  // 5. Custom non-zero [default = ...] (binary FDS + DescMessage)
-  const nonZeroDefaults: Array<{
-    label: string;
-    type: FieldDescriptorProto_Type;
-    defaultValue: string;
-    typeName?: string;
-  }> = [
-    { label: 'int32=42', type: FieldDescriptorProto_Type.INT32, defaultValue: '42' },
-    { label: 'bool=true', type: FieldDescriptorProto_Type.BOOL, defaultValue: 'true' },
-    { label: 'string=abc', type: FieldDescriptorProto_Type.STRING, defaultValue: 'abc' },
-    { label: 'bytes=abc', type: FieldDescriptorProto_Type.BYTES, defaultValue: 'abc' },
-    { label: 'double=1.5', type: FieldDescriptorProto_Type.DOUBLE, defaultValue: '1.5' },
-    { label: 'float=-0.0', type: FieldDescriptorProto_Type.FLOAT, defaultValue: '-0' },
-    {
-      label: 'enum=COLOR_RED',
-      type: FieldDescriptorProto_Type.ENUM,
-      typeName: '.def.Color',
-      defaultValue: 'COLOR_RED',
-    },
-  ];
-  for (const tc of nonZeroDefaults) {
-    const defFds = pbCreate(FileDescriptorSetSchema, {
-      file: [
-        {
-          name: 'def.proto',
-          package: 'def',
-          syntax: 'editions',
-          edition: Edition.EDITION_2026,
-          enumType: [
-            {
-              name: 'Color',
-              value: [
-                { name: 'COLOR_ZERO', number: 0 },
-                { name: 'COLOR_RED', number: 1 },
-              ],
-            },
-          ],
-          messageType: [
-            {
-              name: 'M',
-              field: [
-                {
-                  name: 'val',
-                  number: 1,
-                  label: FieldDescriptorProto_Label.OPTIONAL,
-                  type: tc.type,
-                  typeName: tc.typeName,
-                  defaultValue: tc.defaultValue,
-                },
-              ],
-            },
-          ],
-        },
-      ],
-    });
-    const bytes = pbToBinary(FileDescriptorSetSchema, defFds);
-    assert.throws(
-      () => new DescriptorRegistry(parseBinaryFileDescriptorSet(bytes)),
-      /non-zero default/,
-      `DescriptorRegistry should reject ${tc.label}`,
-    );
-    assert.throws(
-      () => schemaFromProtobufDesc(createFileRegistry(defFds).getMessage('def.M')!),
-      /non-zero default/,
-      `schemaFromProtobufDesc should reject ${tc.label}`,
-    );
-  }
+  // 4. Non-zero default on implicit-presence field is rejected
+  const impDefFds = pbCreate(FileDescriptorSetSchema, {
+    file: [
+      {
+        name: 'imp_def.proto',
+        package: 'impdef',
+        syntax: 'editions',
+        edition: Edition.EDITION_2026,
+        messageType: [
+          {
+            name: 'M',
+            field: [
+              {
+                name: 'val',
+                number: 1,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.INT32,
+                defaultValue: '42',
+                options: { features: { fieldPresence: FeatureSet_FieldPresence.IMPLICIT } },
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+  assert.throws(
+    () =>
+      new DescriptorRegistry(
+        parseBinaryFileDescriptorSet(pbToBinary(FileDescriptorSetSchema, impDefFds)),
+      ),
+    /implicit-presence.*default/i,
+  );
+  assert.throws(
+    () => schemaFromProtobufDesc(createFileRegistry(impDefFds).getMessage('impdef.M')!),
+    /implicit-presence.*default/i,
+  );
 
-  // 6. Non-option extensions rejected in Editions (file-level and message-level)
+  // 5. Non-option extensions and extension ranges (with or without extend declarations) rejected in Editions
   const extFds = pbCreate(FileDescriptorSetSchema, {
     file: [
       {
@@ -888,7 +808,41 @@ test('editions consistently reject unsupported versions, CLOSED enums, LEGACY_RE
     /extension/i,
   );
 
-  // 7. Legacy proto2 TYPE_GROUP remains rejected across DescriptorRegistry and DescMessage
+  const rangeOnlyFds = pbCreate(FileDescriptorSetSchema, {
+    file: [
+      {
+        name: 'range_only.proto',
+        package: 'rng',
+        syntax: 'editions',
+        edition: Edition.EDITION_2026,
+        messageType: [
+          {
+            name: 'Base',
+            extensionRange: [{ start: 100, end: 200 }],
+            field: [
+              {
+                name: 'id',
+                number: 1,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.INT32,
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+  const rangeOnlyBytes = pbToBinary(FileDescriptorSetSchema, rangeOnlyFds);
+  assert.throws(
+    () => new DescriptorRegistry(parseBinaryFileDescriptorSet(rangeOnlyBytes)),
+    /extension range/i,
+  );
+  assert.throws(
+    () => schemaFromProtobufDesc(createFileRegistry(rangeOnlyFds).getMessage('rng.Base')!),
+    /extension range/i,
+  );
+
+  // 6. Legacy proto2 TYPE_GROUP remains rejected across DescriptorRegistry and DescMessage
   const p2GroupFds = pbCreate(FileDescriptorSetSchema, {
     file: [
       {
@@ -934,34 +888,522 @@ test('editions consistently reject unsupported versions, CLOSED enums, LEGACY_RE
     () => schemaFromProtobufDesc(createFileRegistry(p2GroupFds).getMessage('p2grp.Holder')!),
     /TYPE_GROUP/,
   );
+});
 
-  // 8. Editions CLOSED enum via FeatureSet on message level
-  const closedMsgFds = pbCreate(FileDescriptorSetSchema, {
+test('editions CLOSED enums (local, nested, imported proto2/editions, repeated, map value) default to first enumerator and preserve unknown values', () => {
+  const fdsMsg = pbCreate(FileDescriptorSetSchema, {
     file: [
       {
-        name: 'closed_nested.proto',
-        package: 'cn',
+        name: 'legacy_p2.proto',
+        package: 'legacy',
+        syntax: 'proto2',
+        enumType: [
+          {
+            name: 'OldClosed',
+            value: [
+              { name: 'OLD_FIRST', number: 7 },
+              { name: 'OLD_NEG', number: -4 },
+            ],
+          },
+        ],
+      },
+      {
+        name: 'closed_ed.proto',
+        package: 'ce',
         syntax: 'editions',
-        edition: Edition.EDITION_2024,
+        edition: Edition.EDITION_2026,
+        dependency: ['legacy_p2.proto'],
+        enumType: [
+          {
+            name: 'Priority',
+            options: { features: { enumType: FeatureSet_EnumType.CLOSED } },
+            value: [
+              { name: 'PRIORITY_LOW', number: 5 },
+              { name: 'PRIORITY_HIGH', number: 10 },
+              { name: 'PRIORITY_NEG', number: -3 },
+            ],
+          },
+        ],
         messageType: [
           {
-            name: 'Outer',
+            name: 'ClosedHolder',
             options: { features: { enumType: FeatureSet_EnumType.CLOSED } },
-            enumType: [{ name: 'InnerEnum', value: [{ name: 'ZERO', number: 0 }] }],
+            enumType: [
+              {
+                name: 'NestedState',
+                value: [
+                  { name: 'STATE_INIT', number: -9 },
+                  { name: 'STATE_READY', number: 1 },
+                ],
+              },
+            ],
+            oneofDecl: [{ name: 'pick' }],
+            field: [
+              {
+                name: 'priority',
+                number: 1,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.ENUM,
+                typeName: '.ce.Priority',
+              },
+              {
+                name: 'explicit_priority',
+                number: 2,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.ENUM,
+                typeName: '.ce.Priority',
+                defaultValue: 'PRIORITY_NEG',
+              },
+              {
+                name: 'nested_state',
+                number: 3,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.ENUM,
+                typeName: '.ce.ClosedHolder.NestedState',
+              },
+              {
+                name: 'imported_old',
+                number: 4,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.ENUM,
+                typeName: '.legacy.OldClosed',
+              },
+              {
+                name: 'priority_list',
+                number: 5,
+                label: FieldDescriptorProto_Label.REPEATED,
+                type: FieldDescriptorProto_Type.ENUM,
+                typeName: '.ce.Priority',
+              },
+              {
+                name: 'priority_map',
+                number: 6,
+                label: FieldDescriptorProto_Label.REPEATED,
+                type: FieldDescriptorProto_Type.MESSAGE,
+                typeName: '.ce.ClosedHolder.PriorityMapEntry',
+              },
+              {
+                name: 'pick_priority',
+                number: 7,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.ENUM,
+                typeName: '.ce.Priority',
+                oneofIndex: 0,
+              },
+            ],
+            nestedType: [
+              {
+                name: 'PriorityMapEntry',
+                options: { mapEntry: true },
+                field: [
+                  {
+                    name: 'key',
+                    number: 1,
+                    label: FieldDescriptorProto_Label.OPTIONAL,
+                    type: FieldDescriptorProto_Type.STRING,
+                  },
+                  {
+                    name: 'value',
+                    number: 2,
+                    label: FieldDescriptorProto_Label.OPTIONAL,
+                    type: FieldDescriptorProto_Type.ENUM,
+                    typeName: '.ce.Priority',
+                  },
+                ],
+              },
+            ],
           },
         ],
       },
     ],
   });
-  assert.throws(
-    () =>
-      new DescriptorRegistry(
-        parseBinaryFileDescriptorSet(pbToBinary(FileDescriptorSetSchema, closedMsgFds)),
-      ),
-    /CLOSED/,
-  );
-  assert.throws(
-    () => schemaFromProtobufDesc(createFileRegistry(closedMsgFds).getMessage('cn.Outer')!),
-    /CLOSED/,
-  );
+
+  const fdsBytes = pbToBinary(FileDescriptorSetSchema, fdsMsg);
+  const parsed = parseBinaryFileDescriptorSet(fdsBytes);
+  const reg = new DescriptorRegistry(parsed);
+  const pbReg = createFileRegistry(pbFromBinary(FileDescriptorSetSchema, fdsBytes));
+  const desc = pbReg.getMessage('ce.ClosedHolder')!;
+
+  // 1. Absent closed enums resolve to first declared enumerator (or explicit default) and encode as absent
+  const emptyReg = reg.encode('ce.ClosedHolder', {}, { deterministic: true });
+  const emptyDesc = toBinary(desc, create(desc), { deterministic: true });
+  const emptyPbNative = toBinary(desc, pbCreate(desc), { deterministic: true });
+  assert.deepEqual(emptyReg, emptyDesc);
+  assert.deepEqual(emptyReg, emptyPbNative);
+
+  const decEmptyReg = reg.decode('ce.ClosedHolder', emptyReg);
+  const decEmptyDesc = fromBinary<Record<string, unknown>>(desc, emptyDesc);
+  assert.equal(decEmptyReg.priority, 5);
+  assert.equal(decEmptyReg.explicit_priority, -3);
+  assert.equal(decEmptyReg.nested_state, -9);
+  assert.equal(decEmptyReg.imported_old, 7);
+  assert.equal(decEmptyReg.pick_priority, 5);
+
+  assert.equal(decEmptyDesc.priority, 5);
+  assert.equal(decEmptyDesc.explicitPriority, -3);
+  assert.equal(decEmptyDesc.nestedState, -9);
+  assert.equal(decEmptyDesc.importedOld, 7);
+  assert.equal(decEmptyDesc.pickPriority, 5);
+
+  // Re-encoding decoded absent message keeps absent fields off the wire
+  assert.deepEqual(reg.encode('ce.ClosedHolder', decEmptyReg, { deterministic: true }), emptyReg);
+  assert.deepEqual(toBinary(desc, decEmptyDesc, { deterministic: true }), emptyDesc);
+
+  // 2. Present values equal to first enumerator or explicit 0 stay on wire; unknown positive/negative round-trip
+  const presentEqualDefault = {
+    priority: 5,
+    explicitPriority: -3,
+    nestedState: 0,
+    importedOld: 7,
+    priorityList: [5, 0, -3, 999, -777],
+    priorityMap: { first: 5, zero: 0, unkNeg: -42, unkPos: 12345 },
+    pick: { case: 'pickPriority', value: -88 },
+  };
+  const wireReg = reg.encode('ce.ClosedHolder', presentEqualDefault, { deterministic: true });
+  const wireDesc = toBinary(desc, create(desc, presentEqualDefault), { deterministic: true });
+  assert.deepEqual(wireReg, wireDesc);
+  assert.notDeepEqual(wireReg, emptyReg);
+
+  const decPresentReg = reg.decode('ce.ClosedHolder', wireReg);
+  const decPresentDesc = fromBinary<Record<string, unknown>>(desc, wireDesc);
+  assert.equal(decPresentReg.priority, 5);
+  assert.equal(decPresentReg.explicit_priority, -3);
+  assert.equal(decPresentReg.nested_state, 0);
+  assert.equal(decPresentReg.imported_old, 7);
+  assert.deepEqual(decPresentReg.priority_list, [5, 0, -3, 999, -777]);
+  assert.deepEqual(decPresentReg.priority_map, { first: 5, unkNeg: -42, unkPos: 12345, zero: 0 });
+  assert.deepEqual(decPresentReg.pick, { case: 'pickPriority', value: -88 });
+
+  assert.equal(decPresentDesc.priority, 5);
+  assert.equal(decPresentDesc.explicitPriority, -3);
+  assert.equal(decPresentDesc.nestedState, 0);
+  assert.equal(decPresentDesc.importedOld, 7);
+  assert.deepEqual(decPresentDesc.priorityList, [5, 0, -3, 999, -777]);
+  assert.deepEqual(decPresentDesc.priorityMap, { first: 5, unkNeg: -42, unkPos: 12345, zero: 0 });
+  assert.deepEqual(decPresentDesc.pick, { case: 'pickPriority', value: -88 });
+
+  // Re-encoding preserves present fields (including ones equal to default!)
+  assert.deepEqual(toBinary(desc, decPresentDesc, { deterministic: true }), wireDesc);
+  assert.equal(equals(desc, decEmptyDesc, decPresentDesc), false);
+
+  // Unknown negative and positive values on singular closed enum round-trip
+  const unkWire = reg.encode('ce.ClosedHolder', { priority: -123456, importedOld: 987654 });
+  assert.equal(reg.decode('ce.ClosedHolder', unkWire).priority, -123456);
+  assert.equal(reg.decode('ce.ClosedHolder', unkWire).imported_old, 987654);
+  assert.equal(fromBinary<Record<string, unknown>>(desc, unkWire).priority, -123456);
+  assert.equal(fromBinary<Record<string, unknown>>(desc, unkWire).importedOld, 987654);
+});
+
+test('editions non-zero [default = ...] across all scalar and enum types, presence preservation, and replace/merge/clearField semantics', () => {
+  const fdsMsg = pbCreate(FileDescriptorSetSchema, {
+    file: [
+      {
+        name: 'defaults.proto',
+        package: 'def',
+        syntax: 'editions',
+        edition: Edition.EDITION_2026,
+        enumType: [
+          {
+            name: 'Color',
+            value: [
+              { name: 'COLOR_ZERO', number: 0 },
+              { name: 'COLOR_RED', number: 1 },
+              { name: 'COLOR_NEG', number: -5 },
+            ],
+          },
+        ],
+        messageType: [
+          {
+            name: 'AllDefaults',
+            field: [
+              {
+                name: 'b',
+                number: 1,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.BOOL,
+                defaultValue: 'true',
+              },
+              {
+                name: 'i32',
+                number: 2,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.INT32,
+                defaultValue: '-42',
+              },
+              {
+                name: 'i64',
+                number: 3,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.INT64,
+                defaultValue: '-9223372036854775808',
+              },
+              {
+                name: 'u32',
+                number: 4,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.UINT32,
+                defaultValue: '4294967295',
+              },
+              {
+                name: 'u64',
+                number: 5,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.UINT64,
+                defaultValue: '18446744073709551615',
+              },
+              {
+                name: 's32',
+                number: 6,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.SINT32,
+                defaultValue: '-100',
+              },
+              {
+                name: 's64',
+                number: 7,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.SINT64,
+                defaultValue: '9007199254740993',
+              },
+              {
+                name: 'fx32',
+                number: 8,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.FIXED32,
+                defaultValue: '123456',
+              },
+              {
+                name: 'fx64',
+                number: 9,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.FIXED64,
+                defaultValue: '9876543210123',
+              },
+              {
+                name: 'sfx32',
+                number: 10,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.SFIXED32,
+                defaultValue: '-123456',
+              },
+              {
+                name: 'sfx64',
+                number: 11,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.SFIXED64,
+                defaultValue: '-9876543210123',
+              },
+              {
+                name: 'f_neg0',
+                number: 12,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.FLOAT,
+                defaultValue: '-0',
+              },
+              {
+                name: 'f_inf',
+                number: 13,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.FLOAT,
+                defaultValue: 'inf',
+              },
+              {
+                name: 'f_ninf',
+                number: 14,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.FLOAT,
+                defaultValue: '-inf',
+              },
+              {
+                name: 'f_nan',
+                number: 15,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.FLOAT,
+                defaultValue: 'nan',
+              },
+              {
+                name: 'd_neg0',
+                number: 16,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.DOUBLE,
+                defaultValue: '-0.0',
+              },
+              {
+                name: 'd_inf',
+                number: 17,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.DOUBLE,
+                defaultValue: 'inf',
+              },
+              {
+                name: 'd_ninf',
+                number: 18,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.DOUBLE,
+                defaultValue: '-inf',
+              },
+              {
+                name: 'd_nan',
+                number: 19,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.DOUBLE,
+                defaultValue: 'nan',
+              },
+              {
+                name: 'str',
+                number: 20,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.STRING,
+                defaultValue: 'hello\n\t"world"!é🚀',
+              },
+              {
+                name: 'raw',
+                number: 21,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.BYTES,
+                defaultValue: String.raw`\000\001\a\b\f\n\r\t\v\\\'\"\?\376\377abc`,
+              },
+              {
+                name: 'color',
+                number: 22,
+                label: FieldDescriptorProto_Label.OPTIONAL,
+                type: FieldDescriptorProto_Type.ENUM,
+                typeName: '.def.Color',
+                defaultValue: 'COLOR_NEG',
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+
+  const expectedRaw = new Uint8Array([
+    0x00, 0x01, 0x07, 0x08, 0x0c, 0x0a, 0x0d, 0x09, 0x0b, 0x5c, 0x27, 0x22, 0x3f, 0xfe, 0xff, 0x61,
+    0x62, 0x63,
+  ]);
+  const fdsBytes = pbToBinary(FileDescriptorSetSchema, fdsMsg);
+  const reg = new DescriptorRegistry(parseBinaryFileDescriptorSet(fdsBytes));
+  const pbReg = createFileRegistry(pbFromBinary(FileDescriptorSetSchema, fdsBytes));
+  const desc = pbReg.getMessage('def.AllDefaults')!;
+  const schema = schemaFromProtobufDesc<Record<string, unknown>>(desc);
+
+  // 1. Absent fields resolve to declared defaults and encode to 0 bytes
+  const emptyMsg = create(desc);
+  assert.equal(toBinary(desc, emptyMsg).byteLength, 0);
+  assert.equal(reg.encode('def.AllDefaults', {}).byteLength, 0);
+
+  const decEmptyReg = reg.decode('def.AllDefaults', new Uint8Array(0));
+  const decEmptyDesc = fromBinary<Record<string, unknown>>(desc, new Uint8Array(0));
+
+  assert.equal(decEmptyReg.b, true);
+  assert.equal(decEmptyReg.i32, -42);
+  assert.equal(decEmptyReg.i64, -9223372036854775808n);
+  assert.equal(decEmptyReg.u32, 4294967295);
+  assert.equal(decEmptyReg.u64, 18446744073709551615n);
+  assert.equal(decEmptyReg.s32, -100);
+  assert.equal(decEmptyReg.s64, 9007199254740993n);
+  assert.equal(decEmptyReg.fx32, 123456);
+  assert.equal(decEmptyReg.fx64, 9876543210123);
+  assert.equal(decEmptyReg.sfx32, -123456);
+  assert.equal(decEmptyReg.sfx64, -9876543210123);
+  assert.ok(Object.is(decEmptyReg.f_neg0, -0));
+  assert.equal(decEmptyReg.f_inf, Number.POSITIVE_INFINITY);
+  assert.equal(decEmptyReg.f_ninf, Number.NEGATIVE_INFINITY);
+  assert.ok(Number.isNaN(decEmptyReg.f_nan));
+  assert.ok(Object.is(decEmptyReg.d_neg0, -0));
+  assert.equal(decEmptyReg.d_inf, Number.POSITIVE_INFINITY);
+  assert.equal(decEmptyReg.d_ninf, Number.NEGATIVE_INFINITY);
+  assert.ok(Number.isNaN(decEmptyReg.d_nan));
+  assert.equal(decEmptyReg.str, 'hello\n\t"world"!é🚀');
+  assert.deepEqual(decEmptyReg.raw, expectedRaw);
+  assert.equal(decEmptyReg.color, -5);
+
+  assert.equal(decEmptyDesc.b, true);
+  assert.equal(decEmptyDesc.i32, -42);
+  assert.equal(decEmptyDesc.i64, -9223372036854775808n);
+  assert.equal(decEmptyDesc.fx64, 9876543210123n);
+  assert.equal(decEmptyDesc.sfx64, -9876543210123n);
+  assert.ok(Object.is(decEmptyDesc.fNeg0, -0));
+  assert.ok(Object.is(decEmptyDesc.dNeg0, -0));
+  assert.equal(decEmptyDesc.dInf, Number.POSITIVE_INFINITY);
+  assert.equal(decEmptyDesc.dNinf, Number.NEGATIVE_INFINITY);
+  assert.ok(Number.isNaN(decEmptyDesc.dNan));
+  assert.equal(decEmptyDesc.str, 'hello\n\t"world"!é🚀');
+  assert.deepEqual(decEmptyDesc.raw, expectedRaw);
+  assert.equal(decEmptyDesc.color, -5);
+
+  // Defensive copy on bytes default: mutating returned default does not corrupt subsequent reads
+  (decEmptyDesc.raw as Uint8Array)[0] = 0xaa;
+  assert.equal((decEmptyDesc.raw as Uint8Array)[0], 0x00);
+
+  // Re-encoding decoded absent message stays 0 bytes
+  assert.equal(toBinary(desc, decEmptyDesc).byteLength, 0);
+  assert.equal(reg.encode('def.AllDefaults', decEmptyReg).byteLength, 0);
+
+  // 2. Present explicit zeros (+0.0, false, 0, "", empty bytes) and present values equal to defaults stay on wire
+  const explicitZeros = create(desc, {
+    b: false,
+    i32: 0,
+    fNeg0: +0,
+    dNeg0: +0,
+    str: '',
+    raw: new Uint8Array(0),
+    color: 0,
+  });
+  const zeroWire = toBinary(desc, explicitZeros);
+  assert.ok(zeroWire.byteLength > 0);
+  assert.deepEqual(zeroWire, reg.encode('def.AllDefaults', explicitZeros));
+  const decZero = fromBinary<Record<string, unknown>>(desc, zeroWire);
+  assert.equal(decZero.b, false);
+  assert.equal(decZero.i32, 0);
+  assert.ok(Object.is(decZero.fNeg0, +0));
+  assert.ok(Object.is(decZero.dNeg0, +0));
+  assert.equal(decZero.str, '');
+  assert.deepEqual(decZero.raw, new Uint8Array(0));
+  assert.equal(decZero.color, 0);
+  assert.equal(decZero.u32, 4294967295); // still absent -> default
+
+  const equalToDefault = create(desc, {
+    b: true,
+    i32: -42,
+    fNeg0: -0,
+    dNeg0: -0,
+    color: -5,
+  });
+  const eqDefWire = toBinary(desc, equalToDefault);
+  assert.ok(eqDefWire.byteLength > 0);
+  assert.equal(equals(desc, emptyMsg, equalToDefault), false);
+  assert.equal(equals(desc, create(desc, { dNeg0: -0 }), create(desc, { dNeg0: +0 })), false);
+  const decEqDef = fromBinary<Record<string, unknown>>(desc, eqDefWire);
+  assert.ok(Object.is(decEqDef.fNeg0, -0));
+  assert.ok(Object.is(decEqDef.dNeg0, -0));
+  assert.deepEqual(toBinary(desc, decEqDef), eqDefWire);
+
+  // 3. clone preserves absent vs present; clearField & replace-mode decode clear back to absent/default
+  const cloned = clone(desc, decZero);
+  assert.deepEqual(toBinary(desc, cloned), zeroWire);
+  clearField(desc, cloned, 'b');
+  clearField(desc, cloned, 'dNeg0');
+  assert.equal(cloned.b, true);
+  assert.ok(Object.is(cloned.dNeg0, -0));
+  assert.equal(Object.hasOwn(cloned, 'b'), false);
+  assert.equal(Object.hasOwn(cloned, 'dNeg0'), false);
+
+  // Replace mode clears previously present fields back to absent/default
+  const dirtyTarget = create(desc, { b: false, i32: 99, dNeg0: +0, raw: Uint8Array.from([9]) });
+  schema.decode(new Uint8Array(0), dirtyTarget);
+  assert.equal(dirtyTarget.b, true);
+  assert.equal(dirtyTarget.i32, -42);
+  assert.ok(Object.is(dirtyTarget.dNeg0, -0));
+  assert.deepEqual(dirtyTarget.raw, expectedRaw);
+  assert.equal(toBinary(desc, dirtyTarget).byteLength, 0);
+
+  // Merge mode preserves previously present fields while keeping other absent fields at default
+  const mergeTarget = create(desc, { b: false });
+  mergeFromBinary(desc, mergeTarget, toBinary(desc, create(desc, { i32: 7 })));
+  assert.equal(mergeTarget.b, false);
+  assert.equal(mergeTarget.i32, 7);
+  assert.equal(mergeTarget.u32, 4294967295);
+  assert.equal(Object.hasOwn(mergeTarget, 'u32'), false);
 });

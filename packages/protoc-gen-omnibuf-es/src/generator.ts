@@ -1,7 +1,10 @@
 import {
   ProtoScalarType,
+  buildEnumMetaMap,
   isDescriptorOptionExtension,
   resolveEditionFile,
+  resolveEnumMeta,
+  resolveNonZeroFieldDefault,
   parseFieldDescriptorType,
   protoCamelCase,
   safeObjectProperty,
@@ -213,6 +216,41 @@ interface ResolvedField {
   oneofLocalName?: string;
   oneofProtoName?: string;
   explicitPresence: boolean;
+  hasCustomDefault: boolean;
+  defaultExpr?: string;
+  defaultIsBytes?: boolean;
+}
+
+function emitDefaultLiteralExpr(type: number, val: unknown, enumSymbol?: string): string {
+  switch (type) {
+    case ProtoScalarType.BOOL:
+      return val ? 'true' : 'false';
+    case ProtoScalarType.STRING:
+      return JSON.stringify(String(val))
+        .replace(/\u2028/g, '\\u2028')
+        .replace(/\u2029/g, '\\u2029');
+    case ProtoScalarType.BYTES:
+      return `new globalThis.Uint8Array([${Array.from(val as Uint8Array).join(', ')}])`;
+    case ProtoScalarType.FLOAT:
+    case ProtoScalarType.DOUBLE: {
+      const n = val as number;
+      if (Object.is(n, -0)) return '-0';
+      if (n === Number.POSITIVE_INFINITY) return 'globalThis.Infinity';
+      if (n === Number.NEGATIVE_INFINITY) return '-globalThis.Infinity';
+      if (Number.isNaN(n)) return 'globalThis.NaN';
+      return String(n);
+    }
+    case ProtoScalarType.ENUM:
+      return enumSymbol ? `(${String(val)} as ${enumSymbol})` : String(val);
+    case ProtoScalarType.INT64:
+    case ProtoScalarType.UINT64:
+    case ProtoScalarType.SINT64:
+    case ProtoScalarType.FIXED64:
+    case ProtoScalarType.SFIXED64:
+      return typeof val === 'bigint' ? `${val.toString()}n` : String(val);
+    default:
+      return String(val);
+  }
 }
 
 function tsTypeForField(f: ResolvedField): string {
@@ -225,6 +263,7 @@ function tsTypeForField(f: ResolvedField): string {
       subMsgSymbol: f.mapValMsgSymbol,
       oneofLocalName: undefined,
       explicitPresence: false,
+      hasCustomDefault: false,
     }).replace(' | null', '');
     return `{ [key: string]: ${valTs} }`;
   }
@@ -260,13 +299,24 @@ function tsTypeForField(f: ResolvedField): string {
   if (f.type === ProtoScalarType.MESSAGE) {
     return f.oneofLocalName ? `${base} | null | undefined` : `${base} | null`;
   }
-  if (f.explicitPresence || f.oneofLocalName) return `${base} | undefined`;
+  if (f.explicitPresence || f.oneofLocalName) {
+    return f.hasCustomDefault ? base : `${base} | undefined`;
+  }
   return base;
+}
+
+function tsSetterTypeForField(f: ResolvedField): string {
+  const t = tsTypeForField(f);
+  if ((f.explicitPresence || f.oneofLocalName) && f.hasCustomDefault) {
+    return `${t} | undefined`;
+  }
+  return t;
 }
 
 function defaultValueExprForField(f: ResolvedField): string {
   if (f.isMap) return '{}';
   if (f.repeated) return '[]';
+  if (f.hasCustomDefault && f.defaultExpr !== undefined) return f.defaultExpr;
   if (f.explicitPresence) return 'undefined';
   switch (f.type) {
     case ProtoScalarType.STRING:
@@ -401,7 +451,15 @@ function emitMapPayload(type: number, subMsgSymbol: string | undefined, value: s
 function emitFieldValueAccess(f: ResolvedField, objExpr: string): string {
   if (f.oneofLocalName) {
     const g = `((${objExpr} as any).${f.oneofLocalName} ?? ${f.oneofProtoName && f.oneofProtoName !== f.oneofLocalName ? `(${objExpr} as any).${f.oneofProtoName}` : 'undefined'})`;
-    return `((${g} && typeof ${g} === 'object' && 'case' in ${g}) ? ((${g}.case === ${JSON.stringify(f.localName)} || ${g}.case === ${JSON.stringify(f.name)}) ? (${g}.value as any) : undefined) : ((${objExpr} as any).${f.localName} ?? ${f.emitNameAlias ? `(${objExpr} as any).${f.name}` : 'undefined'}))`;
+    const ownFallback = f.emitNameAlias
+      ? `(globalThis.Object.getOwnPropertyDescriptor(${objExpr}, ${JSON.stringify(f.localName)})?.value ?? globalThis.Object.getOwnPropertyDescriptor(${objExpr}, ${JSON.stringify(f.name)})?.value)`
+      : `globalThis.Object.getOwnPropertyDescriptor(${objExpr}, ${JSON.stringify(f.localName)})?.value`;
+    return `((${g} && typeof ${g} === 'object' && 'case' in ${g}) ? ((${g}.case === ${JSON.stringify(f.localName)} || ${g}.case === ${JSON.stringify(f.name)}) ? (${g}.value as any) : undefined) : ${ownFallback})`;
+  }
+  if (f.explicitPresence) {
+    return f.emitNameAlias
+      ? `(globalThis.Object.getOwnPropertyDescriptor(${objExpr}, ${JSON.stringify(f.localName)})?.value ?? globalThis.Object.getOwnPropertyDescriptor(${objExpr}, ${JSON.stringify(f.name)})?.value)`
+      : `globalThis.Object.getOwnPropertyDescriptor(${objExpr}, ${JSON.stringify(f.localName)})?.value`;
   }
   return f.emitNameAlias
     ? `(${objExpr}.${f.localName} ?? ${objExpr}.${f.name})`
@@ -1864,51 +1922,55 @@ function emitOpaqueGetterBody(f: ResolvedField, oneof?: ResolvedOneof): string {
   }
   if (f.explicitPresence || f.oneofLocalName) {
     const srcExpr = oneof ? 'slice' : '__src';
+    const absentExpr =
+      f.hasCustomDefault && f.defaultExpr !== undefined ? f.defaultExpr : 'undefined';
     const oneofPreamble = oneof
-      ? `const slice = $ob.activeOneofSlice(this._raw, ${num}, [${oneof.fields.map((of) => `[${of.number}, ${wireMaskForField(of)}]`).join(', ')}], this._depth); if (!slice) return undefined; `
-      : `const __src = this._sliceField(${num}); if (!__src) return undefined; `;
+      ? `const slice = $ob.activeOneofSlice(this._raw, ${num}, [${oneof.fields.map((of) => `[${of.number}, ${wireMaskForField(of)}]`).join(', ')}], this._depth); if (!slice) return ${absentExpr}; `
+      : `const __src = this._sliceField(${num}); if (!__src) return ${absentExpr}; `;
     switch (f.type) {
       case ProtoScalarType.UINT32:
-        return `${oneofPreamble}const [v, ok] = $ob.readUint32(${srcExpr}, ${num}, this._depth); return (ok ? v : undefined) as any;`;
+        return `${oneofPreamble}const [v, ok] = $ob.readUint32(${srcExpr}, ${num}, this._depth); return (ok ? v : ${absentExpr}) as any;`;
       case ProtoScalarType.ENUM:
-        return `${oneofPreamble}const [v, ok] = $ob.readEnum(${srcExpr}, ${num}, this._depth); return (ok ? v : undefined) as any;`;
+        return `${oneofPreamble}const [v, ok] = $ob.readEnum(${srcExpr}, ${num}, this._depth); return (ok ? v : ${absentExpr}) as any;`;
       case ProtoScalarType.UINT64:
-        return `${oneofPreamble}const [v, ok] = $ob.readUintAuto(${srcExpr}, ${num}, this._depth); return ok ? v : undefined;`;
+        return `${oneofPreamble}const [v, ok] = $ob.readUintAuto(${srcExpr}, ${num}, this._depth); return ok ? v : ${absentExpr};`;
       case ProtoScalarType.INT32:
       case ProtoScalarType.SINT32:
-        return `${oneofPreamble}const [v, ok] = $ob.readInt32(${srcExpr}, ${num}, this._depth); return ok ? v : undefined;`;
+        return `${oneofPreamble}const [v, ok] = $ob.readInt32(${srcExpr}, ${num}, this._depth); return ok ? v : ${absentExpr};`;
       case ProtoScalarType.INT64:
       case ProtoScalarType.SINT64:
-        return `${oneofPreamble}const [v, ok] = $ob.readIntAuto(${srcExpr}, ${num}, this._depth); return ok ? v : undefined;`;
+        return `${oneofPreamble}const [v, ok] = $ob.readIntAuto(${srcExpr}, ${num}, this._depth); return ok ? v : ${absentExpr};`;
       case ProtoScalarType.BOOL:
-        return `${oneofPreamble}const [v, ok] = $ob.readBool(${srcExpr}, ${num}, this._depth); return ok ? v : undefined;`;
+        return `${oneofPreamble}const [v, ok] = $ob.readBool(${srcExpr}, ${num}, this._depth); return ok ? v : ${absentExpr};`;
       case ProtoScalarType.STRING:
-        return `${oneofPreamble}const [v, ok] = $ob.readString(${srcExpr}, ${num}, this._depth); return ok ? v : undefined;`;
+        return `${oneofPreamble}const [v, ok] = $ob.readString(${srcExpr}, ${num}, this._depth); return ok ? v : ${absentExpr};`;
       case ProtoScalarType.BYTES:
-        return `${oneofPreamble}const [v, ok] = $ob.readBytes(${srcExpr}, ${num}, this._depth); return ok ? v : undefined;`;
+        return `${oneofPreamble}const [v, ok] = $ob.readBytes(${srcExpr}, ${num}, this._depth); return ok ? v : ${absentExpr};`;
       case ProtoScalarType.FIXED32:
-        return `${oneofPreamble}const [v, ok] = $ob.readFixed32(${srcExpr}, ${num}, this._depth); return ok ? v : undefined;`;
+        return `${oneofPreamble}const [v, ok] = $ob.readFixed32(${srcExpr}, ${num}, this._depth); return ok ? v : ${absentExpr};`;
       case ProtoScalarType.SFIXED32:
-        return `${oneofPreamble}const [v, ok] = $ob.readSfixed32(${srcExpr}, ${num}, this._depth); return ok ? v : undefined;`;
+        return `${oneofPreamble}const [v, ok] = $ob.readSfixed32(${srcExpr}, ${num}, this._depth); return ok ? v : ${absentExpr};`;
       case ProtoScalarType.FLOAT:
-        return `${oneofPreamble}const [v, ok] = $ob.readFloat32(${srcExpr}, ${num}, this._depth); return ok ? v : undefined;`;
+        return `${oneofPreamble}const [v, ok] = $ob.readFloat32(${srcExpr}, ${num}, this._depth); return ok ? v : ${absentExpr};`;
       case ProtoScalarType.FIXED64:
-        return `${oneofPreamble}const [v, ok] = $ob.readFixed64Auto(${srcExpr}, ${num}, this._depth); return ok ? v : undefined;`;
+        return `${oneofPreamble}const [v, ok] = $ob.readFixed64Auto(${srcExpr}, ${num}, this._depth); return ok ? v : ${absentExpr};`;
       case ProtoScalarType.SFIXED64:
-        return `${oneofPreamble}const [v, ok] = $ob.readSfixed64Auto(${srcExpr}, ${num}, this._depth); return ok ? v : undefined;`;
+        return `${oneofPreamble}const [v, ok] = $ob.readSfixed64Auto(${srcExpr}, ${num}, this._depth); return ok ? v : ${absentExpr};`;
       case ProtoScalarType.DOUBLE:
-        return `${oneofPreamble}const [v, ok] = $ob.readFloat64(${srcExpr}, ${num}, this._depth); return ok ? v : undefined;`;
+        return `${oneofPreamble}const [v, ok] = $ob.readFloat64(${srcExpr}, ${num}, this._depth); return ok ? v : ${absentExpr};`;
       case ProtoScalarType.MESSAGE:
         return `${oneofPreamble}const [v, ok] = $ob.readSubMsgMerged<${f.subMsgSymbol}>(${srcExpr}, ${num}, (sub, target, merge, s, e) => decode${f.subMsgSymbol}(sub, target, this._depth + 1, merge ? { merge: true } : undefined, s, e), this._depth); return ok ? v : undefined;`;
       default:
-        return `return undefined as any;`;
+        return `return ${absentExpr} as any;`;
     }
   }
   switch (f.type) {
     case ProtoScalarType.UINT32:
       return `const __src = this._sliceField(${num}); return (__src ? $ob.readUint32(__src, ${num}, this._depth)[0] : 0) as any;`;
-    case ProtoScalarType.ENUM:
-      return `const __src = this._sliceField(${num}); return (__src ? $ob.readEnum(__src, ${num}, this._depth)[0] : 0) as any;`;
+    case ProtoScalarType.ENUM: {
+      const enumDef = f.hasCustomDefault && f.defaultExpr !== undefined ? f.defaultExpr : '0';
+      return `const __src = this._sliceField(${num}); return (__src ? $ob.readEnum(__src, ${num}, this._depth)[0] : ${enumDef}) as any;`;
+    }
     case ProtoScalarType.UINT64:
       return `const __src = this._sliceField(${num}); return __src ? $ob.readUintAuto(__src, ${num}, this._depth)[0] : 0;`;
     case ProtoScalarType.INT32:
@@ -1994,6 +2056,7 @@ export function generateFileCode(
 ): GeneratedFile {
   const origFile = file;
   const rawAllFiles = allFiles && allFiles.length > 0 ? allFiles : [file];
+  const enumMetaMap = buildEnumMetaMap(rawAllFiles);
   file = resolveEditionFile(file, rawAllFiles);
   const resolvedAllFiles = rawAllFiles.map((f) => (f === origFile ? file : f));
   const fileName = file.name ?? 'messages.proto';
@@ -2241,8 +2304,25 @@ export function generateFileCode(
               ? resolveMessageSymbol(mapEntry.valTypeName, fullProtoName)
               : undefined,
           explicitPresence: false,
+          hasCustomDefault: false,
         };
       } else {
+        const enumSymbol =
+          type === ProtoScalarType.ENUM ? resolveEnumSymbol(f.typeName, fullProtoName) : undefined;
+        const enumMeta =
+          type === ProtoScalarType.ENUM
+            ? resolveEnumMeta(f.typeName, fullProtoName, pkg, enumMetaMap)
+            : undefined;
+        const customDefault =
+          !rep && type !== ProtoScalarType.MESSAGE && (explicitPresence || Boolean(oneofLocalName))
+            ? resolveNonZeroFieldDefault(type, f.defaultValue, enumMeta, false)
+            : !rep && type === ProtoScalarType.ENUM && enumMeta && !enumMeta.open
+              ? resolveNonZeroFieldDefault(type, undefined, enumMeta, false)
+              : undefined;
+        const hasCustomDefault = customDefault !== undefined;
+        const defaultExpr = hasCustomDefault
+          ? emitDefaultLiteralExpr(type, customDefault, enumSymbol)
+          : undefined;
         rf = {
           number: num,
           name,
@@ -2262,13 +2342,13 @@ export function generateFileCode(
             type === ProtoScalarType.MESSAGE
               ? resolveMessageSymbol(f.typeName, fullProtoName)
               : undefined,
-          enumSymbol:
-            type === ProtoScalarType.ENUM
-              ? resolveEnumSymbol(f.typeName, fullProtoName)
-              : undefined,
+          enumSymbol,
           oneofLocalName,
           oneofProtoName,
           explicitPresence,
+          hasCustomDefault,
+          defaultExpr,
+          defaultIsBytes: hasCustomDefault && type === ProtoScalarType.BYTES,
         };
       }
 
@@ -2452,7 +2532,7 @@ export function generateFileCode(
           lines.push(`  ${f.name}?: ${tsTypeForField(f)};`);
         }
       } else {
-        const optMod = f.explicitPresence ? '?' : '';
+        const optMod = f.explicitPresence && !f.hasCustomDefault ? '?' : '';
         lines.push(`  ${f.localName}${optMod}: ${tsTypeForField(f)};`);
         if (f.emitNameAlias) {
           lines.push(`  ${f.name}?: ${tsTypeForField(f)};`);
@@ -2475,6 +2555,8 @@ export function generateFileCode(
         ? `, oneof: ${JSON.stringify(f.oneofLocalName)}, oneofProtoName: ${JSON.stringify(f.oneofProtoName)}`
         : '';
       const presenceProp = f.explicitPresence ? ', explicitPresence: true' : '';
+      const defaultProp =
+        f.hasCustomDefault && f.defaultExpr !== undefined ? `, defaultValue: ${f.defaultExpr}` : '';
       if (f.isMap) {
         const key = schemaTypeString({ type: f.mapKeyType, repeated: false, isMap: false });
         const value = schemaTypeString({ type: f.mapValType, repeated: false, isMap: false });
@@ -2488,7 +2570,7 @@ export function generateFileCode(
         );
       } else {
         lines.push(
-          `    ${f.localName}: { fieldNum: ${f.number}${nameProp}${oneofProp}${presenceProp}, type: '${st}' },`,
+          `    ${f.localName}: { fieldNum: ${f.number}${nameProp}${oneofProp}${presenceProp}${defaultProp}, type: '${st}' },`,
         );
       }
     }
@@ -2520,15 +2602,25 @@ export function generateFileCode(
           f.name !== f.localName
             ? `g?.case === ${JSON.stringify(f.localName)} || g?.case === ${JSON.stringify(f.name)}`
             : `g?.case === ${JSON.stringify(f.localName)}`;
+        const inactiveExpr =
+          f.hasCustomDefault && f.defaultExpr !== undefined ? f.defaultExpr : 'undefined';
         lines.push(
-          `  get ${f.localName}(): ${tsTypeForField(f)} { const g = this.${f.oneofLocalName} as any; return (${caseCheck}) ? g.value : undefined; }`,
+          `  get ${f.localName}(): ${tsTypeForField(f)} { const g = this.${f.oneofLocalName} as any; return (${caseCheck}) ? g.value : ${inactiveExpr}; }`,
         );
         lines.push(
-          `  set ${f.localName}(v: ${tsTypeForField(f)}) { if (v === undefined || v === null) { const g = this.${f.oneofLocalName} as any; if (${caseCheck}) this.${f.oneofLocalName} = { case: undefined }; } else { this.${f.oneofLocalName} = { case: ${JSON.stringify(f.localName)}, value: v as any }; } }`,
+          `  set ${f.localName}(v: ${tsSetterTypeForField(f)}) { if (v === undefined || v === null) { const g = this.${f.oneofLocalName} as any; if (${caseCheck}) this.${f.oneofLocalName} = { case: undefined }; } else { this.${f.oneofLocalName} = { case: ${JSON.stringify(f.localName)}, value: v as any }; } }`,
         );
         if (f.emitNameAlias) {
           lines.push(`  get ${f.name}(): ${tsTypeForField(f)} { return this.${f.localName}; }`);
-          lines.push(`  set ${f.name}(v: ${tsTypeForField(f)}) { this.${f.localName} = v; }`);
+          lines.push(`  set ${f.name}(v: ${tsSetterTypeForField(f)}) { this.${f.localName} = v; }`);
+        }
+      } else if (f.explicitPresence && f.hasCustomDefault) {
+        lines.push(`  declare ${f.localName}: ${tsTypeForField(f)};`);
+        if (f.emitNameAlias) {
+          lines.push(`  get ${f.name}(): ${tsTypeForField(f)} { return this.${f.localName}; }`);
+          lines.push(
+            `  set ${f.name}(v: ${tsTypeForField(f)} | undefined) { if (v === undefined) { delete (this as any).${f.localName}; } else { this.${f.localName} = v; } }`,
+          );
         }
       } else {
         lines.push(`  ${f.localName}: ${tsTypeForField(f)} = ${defaultValueExprForField(f)};`);
@@ -2544,6 +2636,24 @@ export function generateFileCode(
     lines.push(
       `globalThis.Object.defineProperty(${msgName}Msg.prototype, '$typeName', { value: ${JSON.stringify(fullTypeName)}, enumerable: false, writable: true, configurable: true });`,
     );
+    for (const f of fields) {
+      if (
+        !f.oneofLocalName &&
+        f.explicitPresence &&
+        f.hasCustomDefault &&
+        f.defaultExpr !== undefined
+      ) {
+        if (f.defaultIsBytes) {
+          lines.push(
+            `globalThis.Object.defineProperty(${msgName}Msg.prototype, ${JSON.stringify(f.localName)}, { get() { return ${f.defaultExpr}; }, set(v: any) { if (v === undefined) { delete (this as any).${f.localName}; } else { globalThis.Object.defineProperty(this, ${JSON.stringify(f.localName)}, { value: v, writable: true, enumerable: true, configurable: true }); } }, enumerable: false, configurable: true });`,
+          );
+        } else {
+          lines.push(
+            `globalThis.Object.defineProperty(${msgName}Msg.prototype, ${JSON.stringify(f.localName)}, { value: ${f.defaultExpr}, writable: true, enumerable: false, configurable: true });`,
+          );
+        }
+      }
+    }
     lines.push('');
 
     // 3. Factory
@@ -2710,6 +2820,9 @@ export function generateFileCode(
           `      if (globalThis.Object.hasOwn(out, ${JSON.stringify(f.name)})) delete (out as any).${f.name};`,
         );
       }
+      if (!f.oneofLocalName && f.explicitPresence && f.hasCustomDefault) {
+        lines.push(`      delete (out as any).${f.localName};`);
+      }
     }
     lines.push(`      globalThis.Object.assign(out, new ${msgName}Msg());`);
     lines.push(
@@ -2866,7 +2979,7 @@ export function generateFileCode(
       lines.push('  private _dirtySet: globalThis.Set<number> | null = null;');
     }
     for (const f of fields) {
-      lines.push(`  private ${f.storageProp}?: ${tsTypeForField(f)};`);
+      lines.push(`  private ${f.storageProp}?: ${tsSetterTypeForField(f)};`);
     }
     for (const f of nestedOpaqueFields) {
       lines.push(`  private _opaque_${f.localName}?: Opaque${f.subMsgSymbol} | null;`);
@@ -2902,7 +3015,15 @@ export function generateFileCode(
       } else {
         lines.push(`    if (this._dirtySet !== null && this._dirtySet.has(${f.number})) {`);
       }
-      if (f.explicitPresence || f.oneofLocalName) {
+      if (
+        f.hasCustomDefault &&
+        f.defaultExpr !== undefined &&
+        (f.explicitPresence || f.oneofLocalName)
+      ) {
+        lines.push(
+          `      return this.${f.storageProp} !== undefined ? this.${f.storageProp} : ${f.defaultExpr};`,
+        );
+      } else if (f.explicitPresence || f.oneofLocalName) {
         lines.push(`      return this.${f.storageProp};`);
       } else {
         lines.push(`      return this.${f.storageProp}!;`);
@@ -2954,27 +3075,38 @@ export function generateFileCode(
             lines.push('  }');
             lines.push('');
           } else if (f.explicitPresence || f.oneofLocalName) {
-            lines.push(`  ${viewName}(): globalThis.Uint8Array | undefined {`);
+            const viewRet = f.hasCustomDefault
+              ? 'globalThis.Uint8Array'
+              : 'globalThis.Uint8Array | undefined';
+            const viewAbsent =
+              f.hasCustomDefault && f.defaultExpr !== undefined ? f.defaultExpr : 'undefined';
+            lines.push(`  ${viewName}(): ${viewRet} {`);
             if (use32Mask) {
               lines.push(`    if ((this._dirtyMask & (1 << ${f.number})) !== 0) {`);
             } else {
               lines.push(`    if (this._dirtySet !== null && this._dirtySet.has(${f.number})) {`);
             }
-            lines.push(`      return this.${f.storageProp};`);
+            if (f.hasCustomDefault && f.defaultExpr !== undefined) {
+              lines.push(
+                `      return this.${f.storageProp} !== undefined ? this.${f.storageProp} : ${f.defaultExpr};`,
+              );
+            } else {
+              lines.push(`      return this.${f.storageProp};`);
+            }
             lines.push('    }');
             if (oneofGroup) {
               lines.push(
-                `    const slice = $ob.activeOneofSlice(this._raw, ${f.number}, [${oneofGroup.fields.map((of) => `[${of.number}, ${wireMaskForField(of)}]`).join(', ')}], this._depth); if (!slice) return undefined;`,
+                `    const slice = $ob.activeOneofSlice(this._raw, ${f.number}, [${oneofGroup.fields.map((of) => `[${of.number}, ${wireMaskForField(of)}]`).join(', ')}], this._depth); if (!slice) return ${viewAbsent};`,
               );
               lines.push(
-                `    const [v, ok] = $ob.readBytesView(slice, ${f.number}, this._depth); return ok ? v : undefined;`,
+                `    const [v, ok] = $ob.readBytesView(slice, ${f.number}, this._depth); return ok ? v : ${viewAbsent};`,
               );
             } else {
               lines.push(
-                `    const __src = this._sliceField(${f.number}); if (!__src) return undefined;`,
+                `    const __src = this._sliceField(${f.number}); if (!__src) return ${viewAbsent};`,
               );
               lines.push(
-                `    const [v, ok] = $ob.readBytesView(__src, ${f.number}, this._depth); return ok ? v : undefined;`,
+                `    const [v, ok] = $ob.readBytesView(__src, ${f.number}, this._depth); return ok ? v : ${viewAbsent};`,
               );
             }
             lines.push('  }');
@@ -3061,9 +3193,10 @@ export function generateFileCode(
         lines.push('');
       }
 
-      lines.push(`  ${f.setterName}(val: ${tsTypeForField(f)}): void {`);
+      lines.push(`  ${f.setterName}(val: ${tsSetterTypeForField(f)}): void {`);
       if (oneofGroup) {
-        lines.push(`    if (val == null && this.${f.getterName}() == null) return;`);
+        const absentCheck = f.hasName ? `!this.${f.hasName}()` : `this.${f.getterName}() == null`;
+        lines.push(`    if (val == null && ${absentCheck}) return;`);
         for (const ofld of oneofGroup.fields) {
           if (ofld.number !== f.number) {
             lines.push(`    this.${ofld.storageProp} = undefined;`);

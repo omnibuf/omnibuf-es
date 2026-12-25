@@ -6,6 +6,7 @@ import {
   type EnumDescriptorProtoJSON,
   type FileDescriptorProtoJSON,
 } from './protobuf-es.js';
+import { encodeUTF8 } from './wire.js';
 
 const SUPPORTED_EDITIONS = new Set<number | string>([
   1000,
@@ -98,6 +99,273 @@ function isEditionsDescriptorFile(file: FileDescriptorProtoJSON): boolean {
   return false;
 }
 
+const MAX_SAFE_BIGINT = 9007199254740991n;
+const MIN_SAFE_BIGINT = -9007199254740991n;
+const MIN_INT32_BIGINT = -2147483648n;
+const MAX_INT32_BIGINT = 2147483647n;
+const MAX_UINT32_BIGINT = 4294967295n;
+const MIN_INT64_BIGINT = -9223372036854775808n;
+const MAX_INT64_BIGINT = 9223372036854775807n;
+const MAX_UINT64_BIGINT = 18446744073709551615n;
+
+/** Unescape a C-escaped `bytes` default string from `FieldDescriptorProto.default_value`. */
+export function unescapeProtoBytesDefault(str: string): Uint8Array {
+  const out: number[] = [];
+  let i = 0;
+  while (i < str.length) {
+    const ch = str.charCodeAt(i);
+    if (ch !== 0x5c /* \ */) {
+      if (ch <= 0x7f) {
+        out.push(ch);
+        i++;
+      } else {
+        const cp = str.codePointAt(i)!;
+        const unitLen = cp > 0xffff ? 2 : 1;
+        const encoded = encodeUTF8(str.slice(i, i + unitLen));
+        for (let j = 0; j < encoded.length; j++) out.push(encoded[j]!);
+        i += unitLen;
+      }
+      continue;
+    }
+    i++;
+    if (i >= str.length) {
+      throw new Error(`omnibuf: trailing backslash in bytes default value "${str}"`);
+    }
+    const esc = str[i]!;
+    i++;
+    switch (esc) {
+      case 'a':
+        out.push(0x07);
+        break;
+      case 'b':
+        out.push(0x08);
+        break;
+      case 'f':
+        out.push(0x0c);
+        break;
+      case 'n':
+        out.push(0x0a);
+        break;
+      case 'r':
+        out.push(0x0d);
+        break;
+      case 't':
+        out.push(0x09);
+        break;
+      case 'v':
+        out.push(0x0b);
+        break;
+      case '\\':
+        out.push(0x5c);
+        break;
+      case "'":
+        out.push(0x27);
+        break;
+      case '"':
+        out.push(0x22);
+        break;
+      case '?':
+        out.push(0x3f);
+        break;
+      case '0':
+      case '1':
+      case '2':
+      case '3':
+      case '4':
+      case '5':
+      case '6':
+      case '7': {
+        let oct = esc;
+        for (let k = 0; k < 2 && i < str.length; k++) {
+          const d = str.charCodeAt(i);
+          if (d >= 0x30 && d <= 0x37) {
+            oct += str[i]!;
+            i++;
+          } else {
+            break;
+          }
+        }
+        const val = parseInt(oct, 8);
+        if (val > 0xff) {
+          throw new Error(`omnibuf: octal escape \\${oct} out of byte range in bytes default`);
+        }
+        out.push(val);
+        break;
+      }
+      case 'x':
+      case 'X': {
+        let hex = '';
+        for (let k = 0; k < 2 && i < str.length; k++) {
+          const c = str[i]!;
+          if (/^[0-9a-fA-F]$/.test(c)) {
+            hex += c;
+            i++;
+          } else {
+            break;
+          }
+        }
+        if (hex.length === 0) {
+          throw new Error(`omnibuf: invalid hex escape in bytes default value "${str}"`);
+        }
+        out.push(parseInt(hex, 16));
+        break;
+      }
+      case 'u':
+      case 'U': {
+        const expected = esc === 'u' ? 4 : 8;
+        const hex = str.slice(i, i + expected);
+        if (hex.length !== expected || !/^[0-9a-fA-F]+$/.test(hex)) {
+          throw new Error(`omnibuf: invalid unicode escape \\${esc}${hex} in bytes default`);
+        }
+        i += expected;
+        const cp = parseInt(hex, 16);
+        const encoded = encodeUTF8(String.fromCodePoint(cp));
+        for (let j = 0; j < encoded.length; j++) out.push(encoded[j]!);
+        break;
+      }
+      default:
+        throw new Error(`omnibuf: invalid escape \\${esc} in bytes default value "${str}"`);
+    }
+  }
+  return new Uint8Array(out);
+}
+
+/** Parse a `FieldDescriptorProto.default_value` string into its JS/TS runtime value. */
+export function parseProtoDefaultValue(
+  typeNum: number,
+  defaultValue: string,
+  options?: {
+    enumValues?: ReadonlyMap<string, number>;
+    useBigInt?: boolean;
+  },
+): unknown {
+  switch (typeNum) {
+    case ProtoScalarType.STRING:
+      return defaultValue;
+    case ProtoScalarType.BYTES:
+      return unescapeProtoBytesDefault(defaultValue);
+    case ProtoScalarType.BOOL:
+      if (defaultValue === 'true') return true;
+      if (defaultValue === 'false') return false;
+      throw new Error(`omnibuf: invalid bool default value "${defaultValue}"`);
+    case ProtoScalarType.FLOAT:
+    case ProtoScalarType.DOUBLE: {
+      const trimmed = defaultValue.trim();
+      let num: number;
+      if (
+        trimmed === 'inf' ||
+        trimmed === '+inf' ||
+        trimmed === 'Infinity' ||
+        trimmed === '+Infinity'
+      ) {
+        num = Number.POSITIVE_INFINITY;
+      } else if (trimmed === '-inf' || trimmed === '-Infinity') {
+        num = Number.NEGATIVE_INFINITY;
+      } else if (
+        trimmed === 'nan' ||
+        trimmed === '-nan' ||
+        trimmed === '+nan' ||
+        trimmed === 'NaN'
+      ) {
+        num = Number.NaN;
+      } else {
+        const cleaned =
+          trimmed.endsWith('f') || trimmed.endsWith('F') ? trimmed.slice(0, -1) : trimmed;
+        if (cleaned === '') {
+          throw new Error(`omnibuf: invalid float default value "${defaultValue}"`);
+        }
+        num = Number(cleaned);
+        if (Number.isNaN(num)) {
+          throw new Error(`omnibuf: invalid float default value "${defaultValue}"`);
+        }
+      }
+      return typeNum === ProtoScalarType.FLOAT ? Math.fround(num) : num;
+    }
+    case ProtoScalarType.INT32:
+    case ProtoScalarType.SINT32:
+    case ProtoScalarType.SFIXED32: {
+      const trimmed = defaultValue.trim();
+      const normalized = trimmed.startsWith('+') ? trimmed.slice(1) : trimmed;
+      let big: bigint;
+      try {
+        big = BigInt(normalized);
+      } catch {
+        throw new Error(`omnibuf: invalid int32 default value "${defaultValue}"`);
+      }
+      if (big < MIN_INT32_BIGINT || big > MAX_INT32_BIGINT) {
+        throw new Error(`omnibuf: int32 default value "${defaultValue}" out of range`);
+      }
+      return Number(big) | 0;
+    }
+    case ProtoScalarType.UINT32:
+    case ProtoScalarType.FIXED32: {
+      const trimmed = defaultValue.trim();
+      const normalized = trimmed.startsWith('+') ? trimmed.slice(1) : trimmed;
+      let big: bigint;
+      try {
+        big = BigInt(normalized);
+      } catch {
+        throw new Error(`omnibuf: invalid uint32 default value "${defaultValue}"`);
+      }
+      if (big < 0n || big > MAX_UINT32_BIGINT) {
+        throw new Error(`omnibuf: uint32 default value "${defaultValue}" out of range`);
+      }
+      return Number(big) >>> 0;
+    }
+    case ProtoScalarType.INT64:
+    case ProtoScalarType.SINT64:
+    case ProtoScalarType.SFIXED64: {
+      const trimmed = defaultValue.trim();
+      const normalized = trimmed.startsWith('+') ? trimmed.slice(1) : trimmed;
+      let big: bigint;
+      try {
+        big = BigInt(normalized);
+      } catch {
+        throw new Error(`omnibuf: invalid int64 default value "${defaultValue}"`);
+      }
+      if (big < MIN_INT64_BIGINT || big > MAX_INT64_BIGINT) {
+        throw new Error(`omnibuf: int64 default value "${defaultValue}" out of range`);
+      }
+      if (options?.useBigInt) return big;
+      return big >= MIN_SAFE_BIGINT && big <= MAX_SAFE_BIGINT ? Number(big) : big;
+    }
+    case ProtoScalarType.UINT64:
+    case ProtoScalarType.FIXED64: {
+      const trimmed = defaultValue.trim();
+      const normalized = trimmed.startsWith('+') ? trimmed.slice(1) : trimmed;
+      let big: bigint;
+      try {
+        big = BigInt(normalized);
+      } catch {
+        throw new Error(`omnibuf: invalid uint64 default value "${defaultValue}"`);
+      }
+      if (big < 0n || big > MAX_UINT64_BIGINT) {
+        throw new Error(`omnibuf: uint64 default value "${defaultValue}" out of range`);
+      }
+      if (options?.useBigInt) return big;
+      return big <= MAX_SAFE_BIGINT ? Number(big) : big;
+    }
+    case ProtoScalarType.ENUM: {
+      const trimmed = defaultValue.trim();
+      const byName = options?.enumValues?.get(trimmed);
+      if (byName !== undefined) return byName;
+      const normalized = trimmed.startsWith('+') ? trimmed.slice(1) : trimmed;
+      let big: bigint;
+      try {
+        big = BigInt(normalized);
+      } catch {
+        throw new Error(`omnibuf: invalid enum default value "${defaultValue}"`);
+      }
+      if (big < MIN_INT32_BIGINT || big > MAX_INT32_BIGINT) {
+        throw new Error(`omnibuf: enum default value "${defaultValue}" out of range`);
+      }
+      return Number(big) | 0;
+    }
+    default:
+      throw new Error(`omnibuf: default value not supported on field type ${typeNum}`);
+  }
+}
+
 /** Returns true if a text-format `defaultValue` from `FieldDescriptorProto` represents the zero default. */
 export function isZeroDefaultString(
   typeNum: number,
@@ -181,8 +449,10 @@ export function isZeroDecodedDefaultValue(typeNum: number, val: unknown): boolea
   }
 }
 
-interface EnumMeta {
+export interface EnumMeta {
   open: boolean;
+  firstValue: number;
+  valuesByName: Map<string, number>;
   zeroNames: Set<string>;
 }
 
@@ -195,7 +465,7 @@ const EDITION_BASE_FEATURES: EditionFeatures = {
   jsonFormat: 1,
 };
 
-function buildEnumMetaMap(files: readonly FileDescriptorProtoJSON[]): Map<string, EnumMeta> {
+export function buildEnumMetaMap(files: readonly FileDescriptorProtoJSON[]): Map<string, EnumMeta> {
   const map = new Map<string, EnumMeta>();
   for (const file of files) {
     const pkg = file.package ?? '';
@@ -214,13 +484,25 @@ function buildEnumMetaMap(files: readonly FileDescriptorProtoJSON[]): Map<string
         ? mergeEditionFeatures(parentFeatures, en.options?.features)
         : parentFeatures;
       const zeroNames = new Set<string>();
-      for (const v of en.value ?? []) {
-        if (v.number === 0 && v.name) {
-          zeroNames.add(v.name);
+      const valuesByName = new Map<string, number>();
+      let firstValue = 0;
+      const values = en.value ?? [];
+      if (values.length > 0 && values[0]?.number !== undefined) {
+        firstValue = values[0].number | 0;
+      }
+      for (const v of values) {
+        if (v.name !== undefined && v.number !== undefined) {
+          const num = v.number | 0;
+          valuesByName.set(v.name, num);
+          if (num === 0) {
+            zeroNames.add(v.name);
+          }
         }
       }
       map.set(fullName, {
         open: isOpenEnumFeature(resolved.enumType),
+        firstValue,
+        valuesByName,
         zeroNames,
       });
     };
@@ -252,7 +534,7 @@ function buildEnumMetaMap(files: readonly FileDescriptorProtoJSON[]): Map<string
   return map;
 }
 
-function resolveEnumMeta(
+export function resolveEnumMeta(
   rawTypeName: string | undefined,
   enclosingFullName: string,
   pkg: string,
@@ -274,6 +556,31 @@ function resolveEnumMeta(
     if (hit) return hit;
   }
   return enumMap.get(rawTypeName);
+}
+
+/**
+ * Resolve the non-zero custom default value for a singular scalar/enum field,
+ * returning `undefined` when the effective default is the standard zero value.
+ */
+export function resolveNonZeroFieldDefault(
+  typeNum: number,
+  rawDefaultValue: string | undefined,
+  enumMeta: EnumMeta | undefined,
+  useBigInt = false,
+): unknown {
+  let val: unknown;
+  if (rawDefaultValue !== undefined && rawDefaultValue !== '') {
+    val = parseProtoDefaultValue(typeNum, rawDefaultValue, {
+      enumValues: enumMeta?.valuesByName,
+      useBigInt,
+    });
+  } else if (typeNum === ProtoScalarType.ENUM && enumMeta && !enumMeta.open) {
+    val = enumMeta.firstValue;
+  }
+  if (val === undefined || isZeroDecodedDefaultValue(typeNum, val)) {
+    return undefined;
+  }
+  return val;
 }
 
 /** Resolve inherited edition features into the codec's explicit-presence model. */
@@ -300,14 +607,6 @@ export function resolveEditionFile(
   const pkg = result.package ?? '';
   const base = mergeEditionFeatures(EDITION_BASE_FEATURES, result.options?.features);
 
-  const checkEnum = (e: EnumDescriptorProtoJSON, parent: EditionFeatures, scope: string): void => {
-    const features = mergeEditionFeatures(parent, e.options?.features);
-    if (!isOpenEnumFeature(features.enumType)) {
-      const target = scope ? `${scope}.${e.name ?? ''}` : (e.name ?? '');
-      throw new Error(`omnibuf: editions CLOSED enums are not supported (${target})`);
-    }
-  };
-
   const visit = (
     m: DescriptorProtoJSON,
     parent: EditionFeatures,
@@ -315,6 +614,9 @@ export function resolveEditionFile(
     mapFieldFeatures?: EditionFeatures,
   ): void => {
     const fullName = enclosingScope ? `${enclosingScope}.${m.name ?? ''}` : (m.name ?? '');
+    if ((m.extensionRange?.length ?? 0) > 0) {
+      throw new Error(`omnibuf: editions extension ranges are not supported (${fullName})`);
+    }
     for (const ext of m.extension ?? []) {
       if (!isDescriptorOptionExtension(ext)) {
         throw new Error(
@@ -326,7 +628,6 @@ export function resolveEditionFile(
       mergeEditionFeatures(parent, m.options?.features),
       mapFieldFeatures,
     );
-    for (const e of m.enumType ?? []) checkEnum(e, features, fullName);
 
     const isMapEntry = Boolean(m.options?.mapEntry);
     const mapFieldOverrides = new Map<DescriptorProtoJSON, EditionFeatures>();
@@ -359,23 +660,22 @@ export function resolveEditionFile(
         throw new Error(`omnibuf: editions UTF-8 NONE is not supported (${fieldLabel})`);
       }
 
-      if (typeNum === ProtoScalarType.ENUM) {
-        const enumMeta = resolveEnumMeta(f.typeName, fullName, pkg, enumMap);
-        if (enumMeta && !enumMeta.open) {
-          throw new Error(
-            `omnibuf: editions CLOSED enums are not supported (${fieldLabel} -> ${f.typeName ?? ''})`,
-          );
-        }
-      }
-
       if (typeNum !== undefined && f.defaultValue !== undefined && f.defaultValue !== '') {
         const enumMeta =
           typeNum === ProtoScalarType.ENUM
             ? resolveEnumMeta(f.typeName, fullName, pkg, enumMap)
             : undefined;
-        if (!isZeroDefaultString(typeNum, f.defaultValue, enumMeta?.zeroNames)) {
+        const parsedDefault = parseProtoDefaultValue(typeNum, f.defaultValue, {
+          enumValues: enumMeta?.valuesByName,
+        });
+        const isExplicit =
+          f.oneofIndex !== undefined || isExplicitPresenceFeature(resolved.fieldPresence);
+        if (
+          (repeated || isMapEntry || !isExplicit) &&
+          !isZeroDecodedDefaultValue(typeNum, parsedDefault)
+        ) {
           throw new Error(
-            `omnibuf: editions custom non-zero default value "${f.defaultValue}" is not supported (${fieldLabel})`,
+            `omnibuf: editions implicit-presence field cannot have non-zero default value "${f.defaultValue}" (${fieldLabel})`,
           );
         }
       }
@@ -409,7 +709,6 @@ export function resolveEditionFile(
     }
   };
 
-  for (const e of result.enumType ?? []) checkEnum(e, base, pkg);
   for (const m of result.messageType ?? []) visit(m, base, pkg);
   // This is an internal codec model, never a descriptor sent back to protobuf.
   result.syntax = 'proto3';

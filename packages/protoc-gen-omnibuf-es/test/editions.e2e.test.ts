@@ -15,7 +15,6 @@ import {
   CodeGeneratorRequestSchema,
   CodeGeneratorResponseSchema,
   Edition,
-  FeatureSet_EnumType,
   FeatureSet_FieldPresence,
   FeatureSet_Utf8Validation,
   FieldDescriptorProto_Label,
@@ -25,6 +24,7 @@ import {
 import {
   DescriptorRegistry,
   WireBoolFalse,
+  clearField,
   create,
   fromBinary,
   parseBinaryFileDescriptorSet,
@@ -661,25 +661,8 @@ describe('@omnibuf/protoc-gen-omnibuf-es - Protobuf Editions 2023/2024/2026 E2E 
 
       // 2. Real protoc-compiled negative .proto cases checked through protoc --plugin, generateFromDescriptorSet,
       //    DescriptorRegistry, and @bufbuild/protobuf DescMessage!
-      await writeFile(
-        join(workDir, 'legacy_closed.proto'),
-        `syntax = "proto2";\npackage legacy;\nenum OldClosed { OLD_ZERO = 0; OLD_ONE = 1; }\n`,
-      );
-
       const negProtos: Array<{ file: string; content: string; pattern: RegExp; msgType: string }> =
         [
-          {
-            file: 'neg_closed_decl.proto',
-            content: `edition = "2023";\npackage neg;\nenum ClosedE { option features.enum_type = CLOSED; ZERO = 0; }\nmessage M { ClosedE e = 1; }\n`,
-            pattern: /CLOSED/,
-            msgType: 'neg.M',
-          },
-          {
-            file: 'neg_closed_cross.proto',
-            content: `edition = "2026";\npackage neg;\nimport "legacy_closed.proto";\nexport message M { legacy.OldClosed e = 1; }\n`,
-            pattern: /CLOSED/,
-            msgType: 'neg.M',
-          },
           {
             file: 'neg_required.proto',
             content: `edition = "2024";\npackage neg;\nmessage M { int32 id = 1 [features.field_presence = LEGACY_REQUIRED]; }\n`,
@@ -699,27 +682,15 @@ describe('@omnibuf/protoc-gen-omnibuf-es - Protobuf Editions 2023/2024/2026 E2E 
             msgType: 'neg.M',
           },
           {
-            file: 'neg_default_int.proto',
-            content: `edition = "2023";\npackage neg;\nmessage M { int32 count = 1 [default = 42]; }\n`,
-            pattern: /non-zero default/,
-            msgType: 'neg.M',
-          },
-          {
-            file: 'neg_default_str.proto',
-            content: `edition = "2026";\npackage neg;\nexport message M { string name = 1 [default = "alice"]; }\n`,
-            pattern: /non-zero default/,
-            msgType: 'neg.M',
-          },
-          {
-            file: 'neg_default_enum.proto',
-            content: `edition = "2024";\npackage neg;\nenum Kind { KIND_ZERO = 0; KIND_ONE = 1; }\nmessage M { Kind kind = 1 [default = KIND_ONE]; }\n`,
-            pattern: /non-zero default/,
-            msgType: 'neg.M',
-          },
-          {
             file: 'neg_extension.proto',
             content: `edition = "2023";\npackage neg;\nmessage M { int32 id = 1; extensions 100 to 199; }\nextend M { string extra = 100; }\n`,
             pattern: /extension/i,
+            msgType: 'neg.M',
+          },
+          {
+            file: 'neg_extension_range_only.proto',
+            content: `edition = "2026";\npackage neg;\nexport message M { int32 id = 1; extensions 100 to 199; }\n`,
+            pattern: /extension range/i,
             msgType: 'neg.M',
           },
         ];
@@ -765,33 +736,36 @@ describe('@omnibuf/protoc-gen-omnibuf-es - Protobuf Editions 2023/2024/2026 E2E 
         );
       }
 
-      // 3. Direct CLI CodeGeneratorRequest for rejected feature returns clean CodeGeneratorResponse.error (exit 0)
-      const closedReq = pbToBinary(
-        CodeGeneratorRequestSchema,
-        pbCreate(CodeGeneratorRequestSchema, {
-          fileToGenerate: ['c.proto'],
-          protoFile: [
-            {
-              name: 'c.proto',
-              package: 'c',
-              syntax: 'editions',
-              edition: Edition.EDITION_2026,
-              enumType: [
+      // 3. Direct CLI CodeGeneratorRequest for rejected features returns clean CodeGeneratorResponse.error (exit 0)
+      const extRangeResp = pbFromBinary(
+        CodeGeneratorResponseSchema,
+        await runPluginCli(
+          pbToBinary(
+            CodeGeneratorRequestSchema,
+            pbCreate(CodeGeneratorRequestSchema, {
+              fileToGenerate: ['ext_range.proto'],
+              protoFile: [
                 {
-                  name: 'Closed',
-                  options: { features: { enumType: FeatureSet_EnumType.CLOSED } },
-                  value: [{ name: 'ZERO', number: 0 }],
+                  name: 'ext_range.proto',
+                  package: 'er',
+                  syntax: 'editions',
+                  edition: Edition.EDITION_2026,
+                  messageType: [
+                    {
+                      name: 'M',
+                      extensionRange: [{ start: 100, end: 200 }],
+                    },
+                  ],
                 },
               ],
-            },
-          ],
-        }),
+            }),
+          ),
+        ),
       );
-      const closedResp = pbFromBinary(CodeGeneratorResponseSchema, await runPluginCli(closedReq));
-      assert.match(closedResp.error, /CLOSED/);
-      assert.equal(closedResp.supportedFeatures, 3n);
-      assert.equal(closedResp.minimumEdition, 1000);
-      assert.equal(closedResp.maximumEdition, 1002);
+      assert.match(extRangeResp.error, /extension range/i);
+      assert.equal(extRangeResp.supportedFeatures, 3n);
+      assert.equal(extRangeResp.minimumEdition, 1000);
+      assert.equal(extRangeResp.maximumEdition, 1002);
 
       // Verify utf8_validation = NONE and LEGACY_REQUIRED via CLI also return clean CodeGeneratorResponse.error
       const reqErrResp = pbFromBinary(
@@ -867,6 +841,342 @@ describe('@omnibuf/protoc-gen-omnibuf-es - Protobuf Editions 2023/2024/2026 E2E 
         ),
       );
       assert.match(utf8ErrResp.error, /UTF-8 NONE/);
+    } finally {
+      await rm(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('compiles CLOSED enums and non-zero [default = ...] via real protoc + plugin across Tier 1 (eager + Opaque) and Tier 2', async () => {
+    const workDir = await mkdtemp(
+      fileURLToPath(new URL('./tmp-editions-closed-defaults-', import.meta.url)),
+    );
+    try {
+      await writeFile(
+        join(workDir, 'legacy_closed.proto'),
+        `
+syntax = "proto2";
+package legacy;
+
+enum OldClosed {
+  OLD_FIRST = 7;
+  OLD_NEG = -4;
+}
+`,
+      );
+      await writeFile(
+        join(workDir, 'imported_closed.proto'),
+        `
+edition = "2026";
+package imp;
+
+export enum ImportedClosed {
+  option features.enum_type = CLOSED;
+  IMP_START = 11;
+  IMP_ALT = -2;
+}
+`,
+      );
+      await writeFile(
+        join(workDir, 'closed_and_defaults.proto'),
+        `
+edition = "2023";
+package ed.defaults;
+
+import "legacy_closed.proto";
+import "imported_closed.proto";
+
+enum Priority {
+  option features.enum_type = CLOSED;
+  PRIORITY_LOW = 5;
+  PRIORITY_HIGH = 10;
+  PRIORITY_NEG = -3;
+}
+
+enum ClosedMapVal {
+  option features.enum_type = CLOSED;
+  CLOSED_MAP_ZERO = 0;
+  CLOSED_MAP_ONE = 1;
+  CLOSED_MAP_NEG = -3;
+}
+
+enum OpenKind {
+  OPEN_ZERO = 0;
+  OPEN_SPECIAL = 9;
+}
+
+message Config {
+  enum NestedClosed {
+    option features.enum_type = CLOSED;
+    NESTED_FIRST = -9;
+    NESTED_SECOND = 2;
+  }
+
+  bool flag = 1 [default = true];
+  int32 i32 = 2 [default = -42];
+  int64 i64 = 3 [default = -9223372036854775808];
+  uint32 u32 = 4 [default = 4294967295];
+  uint64 u64 = 5 [default = 18446744073709551615];
+  sint32 s32 = 6 [default = -100];
+  sint64 s64 = 7 [default = 9007199254740993];
+  fixed32 fx32 = 8 [default = 123456];
+  fixed64 fx64 = 9 [default = 9876543210123];
+  sfixed32 sfx32 = 10 [default = -123456];
+  sfixed64 sfx64 = 11 [default = -9876543210123];
+  float f_neg0 = 12 [default = -0.0];
+  float f_inf = 13 [default = inf];
+  float f_ninf = 14 [default = -inf];
+  float f_nan = 15 [default = nan];
+  double d_neg0 = 16 [default = -0.0];
+  double d_inf = 17 [default = inf];
+  double d_ninf = 18 [default = -inf];
+  double d_nan = 19 [default = nan];
+  string greeting = 20 [default = "hello\\n\\t\\"world\\"\\\\!\\u00e9🚀"];
+  bytes magic = 21 [default = "\\000\\001\\a\\b\\f\\n\\r\\t\\v\\\\\\'\\"\\xfe\\377abc"];
+  OpenKind open_kind = 22 [default = OPEN_SPECIAL];
+  Priority closed_default = 23;
+  Priority closed_explicit = 24 [default = PRIORITY_NEG];
+  NestedClosed nested_closed = 25;
+  legacy.OldClosed legacy_closed = 26;
+  imp.ImportedClosed imported_closed = 27;
+  repeated Priority closed_list = 28;
+  map<string, ClosedMapVal> closed_map = 29;
+  oneof pick {
+    int32 pick_int = 30 [default = 77];
+    Priority pick_priority = 31;
+  }
+}
+`,
+      );
+
+      const protoFiles = [
+        'legacy_closed.proto',
+        'imported_closed.proto',
+        'closed_and_defaults.proto',
+      ];
+      await runProtocWithPlugin(workDir, workDir, protoFiles);
+
+      const fdsPath = join(workDir, 'closed_and_defaults.fds.pb');
+      const fdsBytes = await runProtocDescriptorSet(workDir, protoFiles, fdsPath, true);
+      const parsedFds = parseBinaryFileDescriptorSet(fdsBytes);
+
+      const emittedTsPaths = protoFiles.map((f) =>
+        join(workDir, f.replace(/\.proto$/, '_omnibuf.pb.ts')),
+      );
+      assertTypechecks(emittedTsPaths);
+
+      const mod = await import(
+        pathToFileURL(join(workDir, 'closed_and_defaults_omnibuf.pb.ts')).href
+      );
+      const reg = new DescriptorRegistry(parsedFds);
+      const pbReg = createFileRegistry(pbFromBinary(FileDescriptorSetSchema, fdsBytes));
+      const desc = pbReg.getMessage('ed.defaults.Config')!;
+
+      const expectedMagic = new Uint8Array([
+        0x00, 0x01, 0x07, 0x08, 0x0c, 0x0a, 0x0d, 0x09, 0x0b, 0x5c, 0x27, 0x22, 0xfe, 0xff, 0x61,
+        0x62, 0x63,
+      ]);
+
+      // 1. Fresh createConfig() resolves all defaults and encodes absent fields as omitted (only empty repeated/map)
+      const empty = mod.createConfig();
+      assert.equal(empty.flag, true);
+      assert.equal(empty.i32, -42);
+      assert.equal(empty.i64, -9223372036854775808n);
+      assert.equal(empty.u32, 4294967295);
+      assert.equal(empty.u64, 18446744073709551615n);
+      assert.equal(empty.s32, -100);
+      assert.equal(empty.s64, 9007199254740993n);
+      assert.equal(empty.fx32, 123456);
+      assert.equal(empty.fx64, 9876543210123);
+      assert.equal(empty.sfx32, -123456);
+      assert.equal(empty.sfx64, -9876543210123);
+      assert.ok(Object.is(empty.fNeg0, -0));
+      assert.equal(empty.fInf, Number.POSITIVE_INFINITY);
+      assert.equal(empty.fNinf, Number.NEGATIVE_INFINITY);
+      assert.ok(Number.isNaN(empty.fNan));
+      assert.ok(Object.is(empty.dNeg0, -0));
+      assert.equal(empty.dInf, Number.POSITIVE_INFINITY);
+      assert.equal(empty.dNinf, Number.NEGATIVE_INFINITY);
+      assert.ok(Number.isNaN(empty.dNan));
+      assert.equal(empty.greeting, 'hello\n\t"world"\\!é🚀');
+      assert.deepEqual(empty.magic, expectedMagic);
+      assert.equal(empty.openKind, 9);
+      assert.equal(empty.closedDefault, 5);
+      assert.equal(empty.closedExplicit, -3);
+      assert.equal(empty.nestedClosed, -9);
+      assert.equal(empty.legacyClosed, 7);
+      assert.equal(empty.importedClosed, 11);
+      assert.equal(empty.pickInt, 77);
+      assert.equal(empty.pickPriority, 5);
+      assert.deepEqual(empty.pick, { case: undefined });
+
+      // Mutating returned default bytes does not affect future reads
+      empty.magic[0] = 0x55;
+      assert.equal(empty.magic[0], 0x00);
+
+      const emptyWire1 = mod.marshalConfigOmniBuf(empty, { deterministic: true });
+      const emptyWireReg = reg.encode('ed.defaults.Config', {}, { deterministic: true });
+      const emptyWireDesc = toBinary(desc, create(desc), { deterministic: true });
+      const emptyWirePb = toBinary(desc, pbCreate(desc), { deterministic: true });
+      const emptyWireCross1 = mod.marshalConfigOmniBuf(create(desc), { deterministic: true });
+      const emptyWireCross2 = mod.marshalConfigOmniBuf(
+        reg.decode('ed.defaults.Config', emptyWireReg),
+        { deterministic: true },
+      );
+      const emptyWireCross3 = toBinary(desc, reg.decode('ed.defaults.Config', emptyWireReg), {
+        deterministic: true,
+      });
+      assert.deepEqual(emptyWire1, emptyWireReg);
+      assert.deepEqual(emptyWire1, emptyWireDesc);
+      assert.deepEqual(emptyWire1, emptyWirePb);
+      assert.deepEqual(emptyWire1, emptyWireCross1);
+      assert.deepEqual(emptyWire1, emptyWireCross2);
+      assert.deepEqual(emptyWire1, emptyWireCross3);
+
+      // 2. Opaque view on empty wire: has* is false, getters return declared defaults
+      const opEmpty = new mod.OpaqueConfig(emptyWire1);
+      assert.equal(opEmpty.hasFlag(), false);
+      assert.equal(opEmpty.getFlag(), true);
+      assert.equal(opEmpty.hasI32(), false);
+      assert.equal(opEmpty.getI32(), -42);
+      assert.equal(opEmpty.hasI64(), false);
+      assert.equal(opEmpty.getI64(), -9223372036854775808n);
+      assert.equal(opEmpty.hasU64(), false);
+      assert.equal(opEmpty.getU64(), 18446744073709551615n);
+      assert.equal(opEmpty.hasFNeg0(), false);
+      assert.ok(Object.is(opEmpty.getFNeg0(), -0));
+      assert.equal(opEmpty.hasDNeg0(), false);
+      assert.ok(Object.is(opEmpty.getDNeg0(), -0));
+      assert.equal(opEmpty.getDInf(), Number.POSITIVE_INFINITY);
+      assert.equal(opEmpty.getDNinf(), Number.NEGATIVE_INFINITY);
+      assert.ok(Number.isNaN(opEmpty.getDNan()));
+      assert.equal(opEmpty.getGreeting(), 'hello\n\t"world"\\!é🚀');
+      assert.deepEqual(opEmpty.getMagic(), expectedMagic);
+      assert.deepEqual(opEmpty.getMagicView(), expectedMagic);
+      assert.equal(opEmpty.hasClosedDefault(), false);
+      assert.equal(opEmpty.getClosedDefault(), 5);
+      assert.equal(opEmpty.hasClosedExplicit(), false);
+      assert.equal(opEmpty.getClosedExplicit(), -3);
+      assert.equal(opEmpty.getNestedClosed(), -9);
+      assert.equal(opEmpty.getLegacyClosed(), 7);
+      assert.equal(opEmpty.getImportedClosed(), 11);
+      assert.equal(opEmpty.hasPickInt(), false);
+      assert.equal(opEmpty.getPickInt(), 77);
+      assert.equal(opEmpty.hasPickPriority(), false);
+      assert.equal(opEmpty.getPickPriority(), 5);
+
+      // 3. Explicit presence: values equal to default, explicit zeros (+0.0/false/0/""/empty bytes), and unknown negative closed enum values stay on wire
+      const explicitVal = mod.createConfig({
+        flag: false,
+        i32: 0,
+        fNeg0: +0,
+        dNeg0: -0,
+        greeting: '',
+        magic: new Uint8Array(0),
+        closedDefault: 5,
+        closedExplicit: -999,
+        nestedClosed: 0,
+        legacyClosed: -777,
+        importedClosed: 4242,
+        closedList: [5, 0, -3, 999, -555],
+        closedMap: { a: 5, zero: 0, unk: -88 },
+        pick: { case: 'pickPriority', value: -123 },
+      });
+      const wire1 = mod.marshalConfigOmniBuf(explicitVal, { deterministic: true });
+      const wireReg = reg.encode('ed.defaults.Config', explicitVal, { deterministic: true });
+      const wireDesc = toBinary(desc, create(desc, explicitVal), { deterministic: true });
+      assert.deepEqual(wire1, wireReg);
+      assert.deepEqual(wire1, wireDesc);
+      assert.notDeepEqual(wire1, emptyWire1);
+
+      const dec1 = mod.decodeConfig(wire1);
+      assert.equal(dec1.flag, false);
+      assert.equal(dec1.i32, 0);
+      assert.ok(Object.is(dec1.fNeg0, +0));
+      assert.ok(Object.is(dec1.dNeg0, -0));
+      assert.equal(dec1.greeting, '');
+      assert.deepEqual(dec1.magic, new Uint8Array(0));
+      assert.equal(dec1.closedDefault, 5);
+      assert.equal(dec1.closedExplicit, -999);
+      assert.equal(dec1.nestedClosed, 0);
+      assert.equal(dec1.legacyClosed, -777);
+      assert.equal(dec1.importedClosed, 4242);
+      assert.deepEqual(dec1.closedList, [5, 0, -3, 999, -555]);
+      assert.deepEqual(dec1.closedMap, { a: 5, unk: -88, zero: 0 });
+      assert.deepEqual(dec1.pick, { case: 'pickPriority', value: -123 });
+      assert.equal(dec1.pickInt, 77);
+      assert.equal(dec1.u32, 4294967295); // still absent -> default
+      assert.deepEqual(mod.marshalConfigOmniBuf(dec1, { deterministic: true }), wire1);
+
+      // Opaque view on present packet + mutations + clearing back to absent/default
+      const opPresent = new mod.OpaqueConfig(wire1);
+      assert.equal(opPresent.hasFlag(), true);
+      assert.equal(opPresent.getFlag(), false);
+      assert.equal(opPresent.hasFNeg0(), true);
+      assert.ok(Object.is(opPresent.getFNeg0(), +0));
+      assert.equal(opPresent.hasDNeg0(), true);
+      assert.ok(Object.is(opPresent.getDNeg0(), -0));
+      assert.equal(opPresent.hasClosedDefault(), true);
+      assert.equal(opPresent.getClosedDefault(), 5);
+      assert.equal(opPresent.getClosedExplicit(), -999);
+      assert.equal(opPresent.getLegacyClosed(), -777);
+      assert.equal(opPresent.getImportedClosed(), 4242);
+      assert.deepEqual(opPresent.getClosedList(), [5, 0, -3, 999, -555]);
+      assert.deepEqual(opPresent.getClosedMap(), { a: 5, unk: -88, zero: 0 });
+      assert.equal(opPresent.hasPickPriority(), true);
+      assert.equal(opPresent.getPickPriority(), -123);
+      assert.equal(opPresent.hasPickInt(), false);
+      assert.equal(opPresent.getPickInt(), 77);
+
+      // Clear present fields via set*(undefined) -> has* becomes false, get* resolves to default, marshal splices them out
+      opPresent.setFlag(undefined);
+      opPresent.setFNeg0(undefined);
+      opPresent.setClosedDefault(undefined);
+      opPresent.setMagic(undefined);
+      opPresent.setPickPriority(undefined);
+      assert.equal(opPresent.hasFlag(), false);
+      assert.equal(opPresent.getFlag(), true);
+      assert.equal(opPresent.hasFNeg0(), false);
+      assert.ok(Object.is(opPresent.getFNeg0(), -0));
+      assert.equal(opPresent.hasClosedDefault(), false);
+      assert.equal(opPresent.getClosedDefault(), 5);
+      assert.equal(opPresent.hasMagic(), false);
+      assert.deepEqual(opPresent.getMagic(), expectedMagic);
+      assert.deepEqual(opPresent.getMagicView(), expectedMagic);
+      assert.equal(opPresent.hasPickPriority(), false);
+      assert.equal(opPresent.getPickPriority(), 5);
+
+      const splicedDec = mod.decodeConfig(opPresent.marshal());
+      assert.equal(splicedDec.flag, true);
+      assert.equal(Object.hasOwn(splicedDec, 'flag'), false);
+      assert.ok(Object.is(splicedDec.fNeg0, -0));
+      assert.equal(Object.hasOwn(splicedDec, 'fNeg0'), false);
+      assert.equal(splicedDec.closedDefault, 5);
+      assert.equal(Object.hasOwn(splicedDec, 'closedDefault'), false);
+      assert.deepEqual(splicedDec.magic, expectedMagic);
+      assert.equal(Object.hasOwn(splicedDec, 'magic'), false);
+      assert.deepEqual(splicedDec.pick, { case: undefined });
+      assert.equal(splicedDec.closedExplicit, -999); // untouched present field preserved
+
+      // 4. Replace mode clears dirty target back to absent/default; clearField also clears back to absent/default
+      const dirty = mod.decodeConfig(wire1);
+      mod.decodeConfig(emptyWire1, dirty);
+      assert.equal(dirty.flag, true);
+      assert.equal(Object.hasOwn(dirty, 'flag'), false);
+      assert.ok(Object.is(dirty.fNeg0, -0));
+      assert.equal(Object.hasOwn(dirty, 'fNeg0'), false);
+      assert.equal(dirty.closedDefault, 5);
+      assert.equal(Object.hasOwn(dirty, 'closedDefault'), false);
+      assert.deepEqual(dirty.magic, expectedMagic);
+      assert.equal(Object.hasOwn(dirty, 'magic'), false);
+      assert.deepEqual(mod.marshalConfigOmniBuf(dirty, { deterministic: true }), emptyWire1);
+
+      const clearable = mod.decodeConfig(wire1);
+      clearField(mod.ConfigSchema, clearable, 'flag');
+      clearField(mod.ConfigSchema, clearable, 'closedDefault');
+      assert.equal(clearable.flag, true);
+      assert.equal(Object.hasOwn(clearable, 'flag'), false);
+      assert.equal(clearable.closedDefault, 5);
+      assert.equal(Object.hasOwn(clearable, 'closedDefault'), false);
     } finally {
       await rm(workDir, { recursive: true, force: true });
     }

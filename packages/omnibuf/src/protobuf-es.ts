@@ -1,9 +1,12 @@
 import {
+  buildEnumMetaMap,
   isDescriptorOptionExtension,
   isSupportedEdition,
   isZeroDecodedDefaultValue,
-  isZeroDefaultString,
+  parseProtoDefaultValue,
   resolveEditionFiles,
+  resolveEnumMeta,
+  resolveNonZeroFieldDefault,
 } from './editions.js';
 import { base64ToUint8Array, readField0SchemaMeta, uint8ArrayToBase64 } from './blind.js';
 import { MaxNestingDepth, decodeUTF8 } from './wire.js';
@@ -105,6 +108,7 @@ export interface ProtobufDescMessage {
   readonly nestedExtensions?: readonly ProtobufDescExtension[];
   readonly proto?: {
     readonly extension?: readonly FieldDescriptorProtoJSON[];
+    readonly extensionRange?: readonly { readonly start?: number; readonly end?: number }[];
     readonly options?: { readonly features?: EditionFeatures };
   };
 }
@@ -155,6 +159,7 @@ export interface DescriptorProtoJSON {
   name?: string;
   field?: FieldDescriptorProtoJSON[];
   extension?: FieldDescriptorProtoJSON[];
+  extensionRange?: Array<{ start?: number; end?: number }>;
   nestedType?: DescriptorProtoJSON[];
   enumType?: EnumDescriptorProtoJSON[];
   oneofDecl?: OneofDescriptorProtoJSON[];
@@ -421,27 +426,12 @@ export function schemaFromProtobufDesc<T extends object = Record<string, unknown
     if (d.file && !validatedFiles.has(d.file)) {
       const fileLabel = d.file.proto?.name ?? d.file.name ?? d.typeName;
       validateDescExtensions(d.file.extensions, d.file.proto?.extension, fileLabel, isEditions);
-      if (isEditions) {
-        for (const en of d.file.enums ?? []) {
-          if (en.open === false) {
-            throw new Error(
-              `omnibuf: editions CLOSED enums are not supported (${en.typeName ?? en.name ?? fileLabel})`,
-            );
-          }
-        }
-      }
       validatedFiles.add(d.file);
     }
-    validateDescExtensions(d.nestedExtensions, d.proto?.extension, d.typeName, isEditions);
-    if (isEditions) {
-      for (const en of d.nestedEnums ?? []) {
-        if (en.open === false) {
-          throw new Error(
-            `omnibuf: editions CLOSED enums are not supported (${en.typeName ?? en.name ?? d.typeName})`,
-          );
-        }
-      }
+    if (isEditions && (d.proto?.extensionRange?.length ?? 0) > 0) {
+      throw new Error(`omnibuf: editions extension ranges are not supported (${d.typeName})`);
     }
+    validateDescExtensions(d.nestedExtensions, d.proto?.extension, d.typeName, isEditions);
     return isEditions;
   }
 
@@ -467,18 +457,6 @@ export function schemaFromProtobufDesc<T extends object = Record<string, unknown
 
     const mapKind = f.mapKind ?? f.mapValue?.kind ?? 'scalar';
     const mapValScalar = f.scalar ?? f.mapValue?.scalar;
-    const isEnumField =
-      f.fieldKind === 'enum' ||
-      (f.fieldKind === 'list' && f.listKind === 'enum') ||
-      (f.fieldKind === 'map' && mapKind === 'enum');
-    if (isEnumField) {
-      const en = f.enum ?? f.mapValue?.enum;
-      if (en?.open === false) {
-        throw new Error(
-          `omnibuf: editions CLOSED enums are not supported (${fieldLabel} -> ${en.typeName ?? en.name ?? ''})`,
-        );
-      }
-    }
 
     const isStringField =
       (f.fieldKind === 'scalar' && f.scalar === ProtoScalarType.STRING) ||
@@ -495,28 +473,65 @@ export function schemaFromProtobufDesc<T extends object = Record<string, unknown
     if (isStringField && utf8None) {
       throw new Error(`omnibuf: editions UTF-8 NONE is not supported (${fieldLabel})`);
     }
+  }
 
-    if (f.fieldKind === 'scalar' || f.fieldKind === 'enum') {
-      const typeNum =
-        f.fieldKind === 'enum' ? ProtoScalarType.ENUM : (f.scalar ?? ProtoScalarType.UINT32);
-      if (typeof f.getDefaultValue === 'function') {
-        const defVal = f.getDefaultValue();
-        if (defVal !== undefined && !isZeroDecodedDefaultValue(typeNum, defVal)) {
-          throw new Error(
-            `omnibuf: editions custom non-zero default value "${String(f.proto?.defaultValue ?? defVal)}" is not supported (${fieldLabel})`,
-          );
-        }
-      } else if (f.proto?.defaultValue !== undefined && f.proto.defaultValue !== '') {
-        const zeroNames = f.enum?.values
-          ? new Set(f.enum.values.filter((v) => v.number === 0 && v.name).map((v) => v.name!))
-          : undefined;
-        if (!isZeroDefaultString(typeNum, f.proto.defaultValue, zeroNames)) {
-          throw new Error(
-            `omnibuf: editions custom non-zero default value "${f.proto.defaultValue}" is not supported (${fieldLabel})`,
-          );
+  function resolveDescFieldCustomDefault(
+    f: ProtobufDescField,
+    scalarNum: number,
+    useBigInt: boolean,
+    isExplicitOrOneof: boolean,
+  ): unknown {
+    let rawVal: unknown;
+    if (f.proto?.defaultValue !== undefined && f.proto.defaultValue !== '') {
+      const enumValues = f.enum?.values
+        ? new Map(
+            f.enum.values
+              .filter((v) => v.name !== undefined && v.number !== undefined)
+              .map((v) => [v.name!, v.number! | 0]),
+          )
+        : undefined;
+      rawVal = parseProtoDefaultValue(scalarNum, f.proto.defaultValue, {
+        enumValues,
+        useBigInt,
+      });
+    } else if (typeof f.getDefaultValue === 'function') {
+      const defVal = f.getDefaultValue();
+      if (defVal !== undefined) {
+        if (scalarNum === ProtoScalarType.FLOAT && typeof defVal === 'number') {
+          rawVal = Math.fround(defVal);
+        } else if (is64BitProtoScalar(scalarNum) && typeof defVal === 'bigint') {
+          if (useBigInt) {
+            rawVal = defVal;
+          } else {
+            rawVal =
+              defVal >= -9007199254740991n && defVal <= 9007199254740991n ? Number(defVal) : defVal;
+          }
+        } else if (is64BitProtoScalar(scalarNum) && typeof defVal === 'number' && useBigInt) {
+          rawVal = BigInt(defVal);
+        } else {
+          rawVal = defVal;
         }
       }
     }
+    if (
+      rawVal === undefined &&
+      f.fieldKind === 'enum' &&
+      f.enum?.open === false &&
+      f.enum.values &&
+      f.enum.values.length > 0 &&
+      f.enum.values[0]?.number !== undefined
+    ) {
+      rawVal = f.enum.values[0].number | 0;
+    }
+    if (rawVal === undefined || isZeroDecodedDefaultValue(scalarNum, rawVal)) {
+      return undefined;
+    }
+    if (!isExplicitOrOneof && f.proto?.defaultValue !== undefined && f.proto.defaultValue !== '') {
+      throw new Error(
+        `omnibuf: editions implicit-presence field cannot have non-zero default value "${f.proto.defaultValue}" (${f.name})`,
+      );
+    }
+    return rawVal;
   }
 
   function build(d: ProtobufDescMessage): MessageSchema<Record<string, unknown>> {
@@ -555,15 +570,23 @@ export function schemaFromProtobufDesc<T extends object = Record<string, unknown
         const scalarNum =
           f.fieldKind === 'enum' ? ProtoScalarType.ENUM : (f.scalar ?? ProtoScalarType.UINT32);
         const { scalar } = scalarTypeFromProto(scalarNum);
+        const fieldUseBigInt = is64BitProtoScalar(scalarNum) ? defaultUseBigInt : false;
+        const customDefault = resolveDescFieldCustomDefault(
+          f,
+          scalarNum,
+          fieldUseBigInt,
+          isExplicitPresence || Boolean(oneofLocalName),
+        );
         specs[propKey] = {
           fieldNum: f.number,
           name: protoName,
           localName: propKey,
           type: scalar,
-          useBigInt: is64BitProtoScalar(scalarNum) ? defaultUseBigInt : false,
+          useBigInt: fieldUseBigInt,
           oneof: oneofLocalName,
           oneofProtoName,
           explicitPresence: isExplicitPresence,
+          ...(customDefault !== undefined ? { defaultValue: customDefault } : {}),
         };
       } else if (f.fieldKind === 'message') {
         if (!f.message) throw new Error(`omnibuf: missing message descriptor for field ${f.name}`);
@@ -709,6 +732,8 @@ export class DescriptorRegistry {
   private readonly schemas = new Map<string, MessageSchema<Record<string, unknown>>>();
 
   constructor(fds: FileDescriptorSetJSON, options?: { useBigInt?: boolean }) {
+    const rawFiles = fds.file ?? [];
+    const enumMetaMap = buildEnumMetaMap(rawFiles);
     fds = { ...fds, file: fds.file ? resolveEditionFiles(fds.file) : undefined };
     const rawMap = new Map<string, DescriptorProtoJSON>();
     const syntaxMap = new Map<string, string>();
@@ -862,6 +887,22 @@ export class DescriptorRegistry {
           }
         } else {
           const { scalar, array } = scalarTypeFromProto(typeNum);
+          const pkg = pkgMap.get(fullName) ?? '';
+          const enumMeta =
+            typeNum === ProtoScalarType.ENUM
+              ? resolveEnumMeta(f.typeName, fullName, pkg, enumMetaMap)
+              : undefined;
+          const customDefault =
+            !repeated && (explicitPresence || Boolean(oneofLocalName))
+              ? resolveNonZeroFieldDefault(
+                  typeNum,
+                  f.defaultValue,
+                  enumMeta,
+                  is64BitProtoScalar(typeNum) ? useBigInt : false,
+                )
+              : !repeated && typeNum === ProtoScalarType.ENUM && enumMeta && !enumMeta.open
+                ? resolveNonZeroFieldDefault(typeNum, undefined, enumMeta, false)
+                : undefined;
           specs[protoName] = {
             fieldNum: num,
             name: protoName,
@@ -870,6 +911,7 @@ export class DescriptorRegistry {
             oneof: oneofLocalName,
             oneofProtoName,
             explicitPresence,
+            ...(customDefault !== undefined ? { defaultValue: customDefault } : {}),
           };
         }
       }
@@ -1152,6 +1194,27 @@ export function parseBinaryFileDescriptorSet(buf: Uint8Array): FileDescriptorSet
     return out;
   }
 
+  function decodeExtensionRange(b: Uint8Array): { start?: number; end?: number } {
+    const out: { start?: number; end?: number } = {};
+    let pos = 0;
+    while (pos < b.length) {
+      const [tag, p1] = readPbVarint(b, pos);
+      pos = p1;
+      const fieldNum = Number(tag >> 3n);
+      const wt = Number(tag & 7n);
+      if (wt === 0 && (fieldNum === 1 || fieldNum === 2)) {
+        const [val, p2] = readPbVarint(b, pos);
+        const num = Number(BigInt.asIntN(32, val));
+        if (fieldNum === 1) out.start = num;
+        else out.end = num;
+        pos = p2;
+      } else {
+        pos = skipPbField(b, pos, wt);
+      }
+    }
+    return out;
+  }
+
   function decodeDescriptorProto(b: Uint8Array, depth = 0): DescriptorProtoJSON {
     if (depth > MaxNestingDepth) {
       throw new Error(
@@ -1161,6 +1224,7 @@ export function parseBinaryFileDescriptorSet(buf: Uint8Array): FileDescriptorSet
     const out: DescriptorProtoJSON = {
       field: [],
       extension: [],
+      extensionRange: [],
       nestedType: [],
       enumType: [],
       oneofDecl: [],
@@ -1177,6 +1241,7 @@ export function parseBinaryFileDescriptorSet(buf: Uint8Array): FileDescriptorSet
           fieldNum === 2 ||
           fieldNum === 3 ||
           fieldNum === 4 ||
+          fieldNum === 5 ||
           fieldNum === 6 ||
           fieldNum === 7 ||
           fieldNum === 8)
@@ -1187,6 +1252,7 @@ export function parseBinaryFileDescriptorSet(buf: Uint8Array): FileDescriptorSet
         else if (fieldNum === 2) out.field!.push(decodeFieldDescriptor(sub));
         else if (fieldNum === 3) out.nestedType!.push(decodeDescriptorProto(sub, depth + 1));
         else if (fieldNum === 4) out.enumType!.push(decodeEnumDescriptor(sub));
+        else if (fieldNum === 5) out.extensionRange!.push(decodeExtensionRange(sub));
         else if (fieldNum === 6) out.extension!.push(decodeFieldDescriptor(sub));
         else if (fieldNum === 7) out.options = decodeMessageOptions(sub);
         else if (fieldNum === 8) out.oneofDecl!.push(decodeOneofDescriptor(sub));
