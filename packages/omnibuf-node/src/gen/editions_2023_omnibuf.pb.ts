@@ -45,12 +45,15 @@ export function createEditions2023Child(
   return Editions2023ChildSchema.create(init);
 }
 
-export function minBytesEditions2023Child(msg: Partial<Editions2023Child>): number {
-  let sz = 4;
-  {
-    const s = msg.note;
-    if (typeof s === 'string') sz += s.length;
+export function minBytesEditions2023Child(
+  msg: Partial<Editions2023Child>,
+  depth = 0,
+  visiting?: globalThis.Set<object>,
+): number {
+  if (depth > $ob.MaxNestingDepth || (visiting !== undefined && visiting.has(msg))) {
+    throw new globalThis.Error('omnibuf: cyclic message reference or nesting depth limit exceeded');
   }
+  let sz = 0;
   return sz;
 }
 
@@ -58,15 +61,22 @@ export function encodeEditions2023Child(
   enc: $ob.Encoder,
   msg: Partial<Editions2023Child>,
   options?: $ob.MarshalOptions,
+  depth = 0,
+  visiting?: globalThis.Set<object>,
 ): void {
+  if (depth > $ob.MaxNestingDepth) {
+    throw new globalThis.Error(
+      `omnibuf: encoding nesting depth ${depth} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+    );
+  }
   {
-    const __v = msg.id;
+    const __v = globalThis.Object.getOwnPropertyDescriptor(msg, 'id')?.value;
     if (__v !== undefined && __v !== null) {
       enc.writeInt(1, globalThis.Number(__v ?? 0) | 0);
     }
   }
   {
-    const __v = msg.note;
+    const __v = globalThis.Object.getOwnPropertyDescriptor(msg, 'note')?.value;
     if (__v !== undefined && __v !== null) {
       enc.writeString(2, __v ?? '');
     }
@@ -105,15 +115,28 @@ export function decodeEditions2023Child(
   options?: $ob.BinaryReadOptions,
   startPos = 0,
   endPos = buf.length,
+  dv?: globalThis.DataView,
+  budget?: $ob.DecodeBudget,
 ): Editions2023Child {
-  const maxDepth = options?.recursionLimit ?? $ob.MaxNestingDepth;
+  const maxDepth = $ob.validateRecursionLimit(options?.recursionLimit);
+  if (depth === 0) {
+    const maxMsgBytes = $ob.validateMaxMessageBytes(options?.maxMessageBytes);
+    if (endPos - startPos > maxMsgBytes) {
+      throw new globalThis.Error(
+        `omnibuf: message size ${endPos - startPos} exceeds maxMessageBytes (${maxMsgBytes})`,
+      );
+    }
+  }
   const readUnknown = options?.readUnknownFields ?? true;
   if (depth > maxDepth) {
     throw new globalThis.Error(
       `omnibuf: nesting depth ${depth} exceeds MaxNestingDepth (${maxDepth})`,
     );
   }
+  const activeBudget = budget ?? $ob.createDecodeBudget(options);
+  activeBudget.consume(1, 64);
   const out: Editions2023Child = target ?? new Editions2023ChildMsg();
+  let unknownFields: $ob.UnknownField[] | null = null;
   if (target !== undefined) {
     if (!(out instanceof Editions2023ChildMsg)) {
       globalThis.Object.setPrototypeOf(out, Editions2023ChildMsg.prototype);
@@ -122,13 +145,10 @@ export function decodeEditions2023Child(
       globalThis.Object.assign(out, new Editions2023ChildMsg());
       if (globalThis.Object.hasOwn(out, '$unknown')) delete (out as any).$unknown;
     }
+    if (globalThis.Array.isArray((out as any).$unknown)) unknownFields = (out as any).$unknown;
   }
   const n = endPos;
   let pos = startPos;
-  let unknownFields: $ob.UnknownField[] | null =
-    target !== undefined && globalThis.Array.isArray((out as any).$unknown)
-      ? (out as any).$unknown
-      : null;
   while (pos < n) {
     let tag = 0;
     const b0 = buf[pos]!;
@@ -147,6 +167,7 @@ export function decodeEditions2023Child(
     }
     switch (tag) {
       case 12: {
+        activeBudget.consume(1);
         const nextPos = $ob.validateField0At(buf, pos, 12, depth, maxDepth, n);
         if (nextPos < 0) throw new globalThis.Error('omnibuf: invalid Field #0');
         pos = nextPos;
@@ -188,10 +209,12 @@ export function decodeEditions2023Child(
           const sLen = sb >>> 1;
           pos += 1;
           if (pos + sLen > n) throw new globalThis.Error('omnibuf: truncated string');
+          activeBudget.consumeBytes(sLen);
           out.note = $ob.decodeUTF8Len(buf, pos, sLen);
           pos += sLen;
         } else {
           const [s, nextPos] = $ob.readLenSlice(buf, pos, 0, n);
+          activeBudget.consumeBytes(s.length);
           out.note = $ob.decodeUTF8(s);
           pos = nextPos;
         }
@@ -208,8 +231,10 @@ export function decodeEditions2023Child(
           wt,
           depth,
           maxDepth,
+          activeBudget,
         );
         if (readUnknown) {
+          activeBudget.consume(1, 32 + (pos - valStart));
           if (!unknownFields) unknownFields = [];
           unknownFields.push({
             no: fieldNum,
@@ -334,6 +359,12 @@ export class OpaqueEditions2023Child {
     this._dirtyMask |= 1 << 2;
   }
 
+  /** @internal */
+  _isDirty(): boolean {
+    if (this._dirtyMask !== 0) return true;
+    return false;
+  }
+
   marshal(options?: $ob.MarshalOptions): globalThis.Uint8Array {
     let outBuf: globalThis.Uint8Array;
     if (this._dirtyMask !== 0) {
@@ -346,7 +377,7 @@ export class OpaqueEditions2023Child {
             case 1: {
               const msg = { id: this._id } as Partial<Editions2023Child>;
               {
-                const __v = msg.id;
+                const __v = globalThis.Object.getOwnPropertyDescriptor(msg, 'id')?.value;
                 if (__v !== undefined && __v !== null) {
                   enc.writeInt(1, globalThis.Number(__v ?? 0) | 0);
                 }
@@ -356,7 +387,7 @@ export class OpaqueEditions2023Child {
             case 2: {
               const msg = { note: this._note } as Partial<Editions2023Child>;
               {
-                const __v = msg.note;
+                const __v = globalThis.Object.getOwnPropertyDescriptor(msg, 'note')?.value;
                 if (__v !== undefined && __v !== null) {
                   enc.writeString(2, __v ?? '');
                 }
@@ -680,15 +711,30 @@ export function createTestEditions2023(
   return TestEditions2023Schema.create(init);
 }
 
-export function minBytesTestEditions2023(msg: Partial<TestEditions2023>): number {
-  let sz = 34;
+export function minBytesTestEditions2023(
+  msg: Partial<TestEditions2023>,
+  depth = 0,
+  visiting?: globalThis.Set<object>,
+): number {
+  if (depth > $ob.MaxNestingDepth || (visiting !== undefined && visiting.has(msg))) {
+    throw new globalThis.Error('omnibuf: cyclic message reference or nesting depth limit exceeded');
+  }
+  let sz = 4;
   {
-    const s = msg.explicitString ?? msg.explicit_string;
-    if (typeof s === 'string') sz += s.length;
+    const m = msg.child;
+    if (m !== null && m !== undefined) sz += 2 + minBytesEditions2023Child(m, depth + 1, visiting);
   }
   {
-    const b = msg.explicitBytes ?? msg.explicit_bytes;
-    if (b !== null && b !== undefined) sz += b.length;
+    const m = msg.delimitedChild ?? msg.delimited_child;
+    if (m !== null && m !== undefined) sz += 2 + minBytesEditions2023Child(m, depth + 1, visiting);
+  }
+  {
+    const a = msg.packedVals ?? msg.packed_vals;
+    if (a !== undefined && a !== null) sz += a.length;
+  }
+  {
+    const a = msg.expandedVals ?? msg.expanded_vals;
+    if (a !== undefined && a !== null) sz += a.length;
   }
   return sz;
 }
@@ -697,145 +743,187 @@ export function encodeTestEditions2023(
   enc: $ob.Encoder,
   msg: Partial<TestEditions2023>,
   options?: $ob.MarshalOptions,
+  depth = 0,
+  visiting?: globalThis.Set<object>,
 ): void {
-  {
-    const __v = msg.explicitInt ?? msg.explicit_int;
-    if (__v !== undefined && __v !== null) {
-      enc.writeInt(1, globalThis.Number(__v ?? 0) | 0);
-    }
+  if (depth > $ob.MaxNestingDepth) {
+    throw new globalThis.Error(
+      `omnibuf: encoding nesting depth ${depth} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+    );
   }
-  {
-    const __v = msg.explicitBool ?? msg.explicit_bool;
-    if (__v !== undefined && __v !== null) {
-      enc.writeBool(2, globalThis.Boolean(__v));
-    }
+  const __visiting = visiting ?? new globalThis.Set<object>();
+  if (__visiting.has(msg)) {
+    throw new globalThis.Error('omnibuf: cyclic message reference detected during encoding');
   }
-  {
-    const __v = msg.explicitString ?? msg.explicit_string;
-    if (__v !== undefined && __v !== null) {
-      enc.writeString(3, __v ?? '');
+  __visiting.add(msg);
+  try {
+    {
+      const __v =
+        globalThis.Object.getOwnPropertyDescriptor(msg, 'explicitInt')?.value ??
+        globalThis.Object.getOwnPropertyDescriptor(msg, 'explicit_int')?.value;
+      if (__v !== undefined && __v !== null) {
+        enc.writeInt(1, globalThis.Number(__v ?? 0) | 0);
+      }
     }
-  }
-  {
-    const __v = msg.explicitBytes ?? msg.explicit_bytes;
-    if (__v !== undefined && __v !== null) {
-      enc.writeBytes(4, __v ?? new globalThis.Uint8Array(0));
+    {
+      const __v =
+        globalThis.Object.getOwnPropertyDescriptor(msg, 'explicitBool')?.value ??
+        globalThis.Object.getOwnPropertyDescriptor(msg, 'explicit_bool')?.value;
+      if (__v !== undefined && __v !== null) {
+        enc.writeBool(2, !!__v);
+      }
     }
-  }
-  {
-    const __v = msg.explicitDouble ?? msg.explicit_double;
-    if (__v !== undefined && __v !== null) {
-      enc.writeFloat64(5, __v ?? 0);
+    {
+      const __v =
+        globalThis.Object.getOwnPropertyDescriptor(msg, 'explicitString')?.value ??
+        globalThis.Object.getOwnPropertyDescriptor(msg, 'explicit_string')?.value;
+      if (__v !== undefined && __v !== null) {
+        enc.writeString(3, __v ?? '');
+      }
     }
-  }
-  {
-    const __v = msg.status;
-    if (__v !== undefined && __v !== null) {
-      enc.writeInt(6, globalThis.Number(__v ?? 0) | 0);
+    {
+      const __v =
+        globalThis.Object.getOwnPropertyDescriptor(msg, 'explicitBytes')?.value ??
+        globalThis.Object.getOwnPropertyDescriptor(msg, 'explicit_bytes')?.value;
+      if (__v !== undefined && __v !== null) {
+        enc.writeBytes(4, __v ?? new globalThis.Uint8Array(0));
+      }
     }
-  }
-  enc.writeInt(7, globalThis.Number(msg.implicitCount ?? msg.implicit_count ?? 0) | 0);
-  enc.writeBool(8, globalThis.Boolean(msg.implicitFlag ?? msg.implicit_flag));
-  {
-    const subVal = msg.child;
-    if (subVal !== null && subVal !== undefined) {
-      enc.beginSubMsg(9, minBytesEditions2023Child(subVal));
-      encodeEditions2023Child(enc, subVal, options);
-      enc.endSubMsg();
+    {
+      const __v =
+        globalThis.Object.getOwnPropertyDescriptor(msg, 'explicitDouble')?.value ??
+        globalThis.Object.getOwnPropertyDescriptor(msg, 'explicit_double')?.value;
+      if (__v !== undefined && __v !== null) {
+        enc.writeFloat64(5, __v ?? 0);
+      }
     }
-  }
-  {
-    const subVal = msg.delimitedChild ?? msg.delimited_child;
-    if (subVal !== null && subVal !== undefined) {
-      enc.beginSubMsg(10, minBytesEditions2023Child(subVal));
-      encodeEditions2023Child(enc, subVal, options);
-      enc.endSubMsg();
+    {
+      const __v = globalThis.Object.getOwnPropertyDescriptor(msg, 'status')?.value;
+      if (__v !== undefined && __v !== null) {
+        enc.writeInt(6, globalThis.Number(__v ?? 0) | 0);
+      }
     }
-  }
-  enc.writeSintArr(11, msg.packedVals ?? msg.packed_vals ?? []);
-  enc.writeSintArr(12, msg.expandedVals ?? msg.expanded_vals ?? []);
-  {
-    const entries = globalThis.Object.entries(msg.scores ?? {});
-    if (options?.deterministic) entries.sort(([a], [b]) => $ob.compareUTF8Strings(a, b));
-    enc.writeTag(13, 14);
-    enc.beginContainer(3 + entries.length * 2);
-    enc.writeByte(10);
-    enc.writeByte(1);
-    enc.writeRawVarint(entries.length);
-    for (const [k, v] of entries) {
-      enc.writeRawStringPayload(k);
-      enc.writeRawVarint($ob.encodeZigZag(globalThis.Number(v) | 0));
+    enc.writeInt(7, globalThis.Number(msg.implicitCount ?? msg.implicit_count ?? 0) | 0);
+    enc.writeBool(8, !!(msg.implicitFlag ?? msg.implicit_flag));
+    {
+      const subVal = msg.child;
+      if (subVal !== null && subVal !== undefined) {
+        enc.beginSubMsg(9, minBytesEditions2023Child(subVal, depth + 1, __visiting));
+        encodeEditions2023Child(enc, subVal, options, depth + 1, __visiting);
+        enc.endSubMsg();
+      }
     }
-    enc.endContainer();
-  }
-  {
-    const __v =
-      ((msg as any).choice ?? undefined) &&
-      typeof ((msg as any).choice ?? undefined) === 'object' &&
-      'case' in ((msg as any).choice ?? undefined)
-        ? ((msg as any).choice ?? undefined).case === 'choiceInt' ||
-          ((msg as any).choice ?? undefined).case === 'choice_int'
-          ? (((msg as any).choice ?? undefined).value as any)
-          : undefined
-        : ((msg as any).choiceInt ?? (msg as any).choice_int);
-    if (__v !== undefined && __v !== null) {
-      enc.writeInt(14, globalThis.Number(__v ?? 0) | 0);
+    {
+      const subVal = msg.delimitedChild ?? msg.delimited_child;
+      if (subVal !== null && subVal !== undefined) {
+        enc.beginSubMsg(10, minBytesEditions2023Child(subVal, depth + 1, __visiting));
+        encodeEditions2023Child(enc, subVal, options, depth + 1, __visiting);
+        enc.endSubMsg();
+      }
     }
-  }
-  {
-    const __v =
-      ((msg as any).choice ?? undefined) &&
-      typeof ((msg as any).choice ?? undefined) === 'object' &&
-      'case' in ((msg as any).choice ?? undefined)
-        ? ((msg as any).choice ?? undefined).case === 'choiceText' ||
-          ((msg as any).choice ?? undefined).case === 'choice_text'
-          ? (((msg as any).choice ?? undefined).value as any)
-          : undefined
-        : ((msg as any).choiceText ?? (msg as any).choice_text);
-    if (__v !== undefined && __v !== null) {
-      enc.writeString(15, __v ?? '');
+    if (depth + 1 > $ob.MaxNestingDepth)
+      throw new globalThis.Error(
+        `omnibuf: encoding nesting depth ${depth + 1} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+      );
+    enc.writeSintArr(11, msg.packedVals ?? msg.packed_vals ?? []);
+    if (depth + 1 > $ob.MaxNestingDepth)
+      throw new globalThis.Error(
+        `omnibuf: encoding nesting depth ${depth + 1} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+      );
+    enc.writeSintArr(12, msg.expandedVals ?? msg.expanded_vals ?? []);
+    {
+      if (depth + 1 > $ob.MaxNestingDepth)
+        throw new globalThis.Error(
+          `omnibuf: encoding nesting depth ${depth + 1} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+        );
+      const entries = globalThis.Object.entries(msg.scores ?? {});
+      if (options?.deterministic) entries.sort(([a], [b]) => $ob.compareUTF8Strings(a, b));
+      enc.writeTag(13, 14);
+      enc.beginContainer(3 + entries.length * 2);
+      enc.writeByte(10);
+      enc.writeByte(1);
+      enc.writeRawVarint(entries.length);
+      for (const [k, v] of entries) {
+        enc.writeRawStringPayload(k);
+        enc.writeRawVarint($ob.encodeZigZag(globalThis.Number(v) | 0));
+      }
+      enc.endContainer();
     }
-  }
-  {
-    const __v =
-      ((msg as any).choice ?? undefined) &&
-      typeof ((msg as any).choice ?? undefined) === 'object' &&
-      'case' in ((msg as any).choice ?? undefined)
-        ? ((msg as any).choice ?? undefined).case === 'choiceFlag' ||
-          ((msg as any).choice ?? undefined).case === 'choice_flag'
-          ? (((msg as any).choice ?? undefined).value as any)
-          : undefined
-        : ((msg as any).choiceFlag ?? (msg as any).choice_flag);
-    if (__v !== undefined && __v !== null) {
-      enc.writeBool(16, globalThis.Boolean(__v));
+    {
+      const __v =
+        ((msg as any).choice ?? undefined) &&
+        typeof ((msg as any).choice ?? undefined) === 'object' &&
+        'case' in ((msg as any).choice ?? undefined)
+          ? ((msg as any).choice ?? undefined).case === 'choiceInt' ||
+            ((msg as any).choice ?? undefined).case === 'choice_int'
+            ? (((msg as any).choice ?? undefined).value as any)
+            : undefined
+          : (globalThis.Object.getOwnPropertyDescriptor(msg, 'choiceInt')?.value ??
+            globalThis.Object.getOwnPropertyDescriptor(msg, 'choice_int')?.value);
+      if (__v !== undefined && __v !== null) {
+        enc.writeInt(14, globalThis.Number(__v ?? 0) | 0);
+      }
     }
-  }
-  {
-    const __v =
-      ((msg as any).choice ?? undefined) &&
-      typeof ((msg as any).choice ?? undefined) === 'object' &&
-      'case' in ((msg as any).choice ?? undefined)
-        ? ((msg as any).choice ?? undefined).case === 'choiceChild' ||
-          ((msg as any).choice ?? undefined).case === 'choice_child'
-          ? (((msg as any).choice ?? undefined).value as any)
-          : undefined
-        : ((msg as any).choiceChild ?? (msg as any).choice_child);
-    if (__v !== undefined && __v !== null) {
-      {
-        const subVal = __v;
-        if (subVal !== null && subVal !== undefined) {
-          enc.beginSubMsg(17, minBytesEditions2023Child(subVal));
-          encodeEditions2023Child(enc, subVal, options);
-          enc.endSubMsg();
+    {
+      const __v =
+        ((msg as any).choice ?? undefined) &&
+        typeof ((msg as any).choice ?? undefined) === 'object' &&
+        'case' in ((msg as any).choice ?? undefined)
+          ? ((msg as any).choice ?? undefined).case === 'choiceText' ||
+            ((msg as any).choice ?? undefined).case === 'choice_text'
+            ? (((msg as any).choice ?? undefined).value as any)
+            : undefined
+          : (globalThis.Object.getOwnPropertyDescriptor(msg, 'choiceText')?.value ??
+            globalThis.Object.getOwnPropertyDescriptor(msg, 'choice_text')?.value);
+      if (__v !== undefined && __v !== null) {
+        enc.writeString(15, __v ?? '');
+      }
+    }
+    {
+      const __v =
+        ((msg as any).choice ?? undefined) &&
+        typeof ((msg as any).choice ?? undefined) === 'object' &&
+        'case' in ((msg as any).choice ?? undefined)
+          ? ((msg as any).choice ?? undefined).case === 'choiceFlag' ||
+            ((msg as any).choice ?? undefined).case === 'choice_flag'
+            ? (((msg as any).choice ?? undefined).value as any)
+            : undefined
+          : (globalThis.Object.getOwnPropertyDescriptor(msg, 'choiceFlag')?.value ??
+            globalThis.Object.getOwnPropertyDescriptor(msg, 'choice_flag')?.value);
+      if (__v !== undefined && __v !== null) {
+        enc.writeBool(16, !!__v);
+      }
+    }
+    {
+      const __v =
+        ((msg as any).choice ?? undefined) &&
+        typeof ((msg as any).choice ?? undefined) === 'object' &&
+        'case' in ((msg as any).choice ?? undefined)
+          ? ((msg as any).choice ?? undefined).case === 'choiceChild' ||
+            ((msg as any).choice ?? undefined).case === 'choice_child'
+            ? (((msg as any).choice ?? undefined).value as any)
+            : undefined
+          : (globalThis.Object.getOwnPropertyDescriptor(msg, 'choiceChild')?.value ??
+            globalThis.Object.getOwnPropertyDescriptor(msg, 'choice_child')?.value);
+      if (__v !== undefined && __v !== null) {
+        {
+          const subVal = __v;
+          if (subVal !== null && subVal !== undefined) {
+            enc.beginSubMsg(17, minBytesEditions2023Child(subVal, depth + 1, __visiting));
+            encodeEditions2023Child(enc, subVal, options, depth + 1, __visiting);
+            enc.endSubMsg();
+          }
         }
       }
     }
-  }
-  if (options?.writeUnknownFields && globalThis.Array.isArray((msg as any).$unknown)) {
-    for (const uf of (msg as any).$unknown as $ob.UnknownField[]) {
-      enc.writeTag(uf.no, uf.wireType);
-      enc.writeRaw(uf.data);
+    if (options?.writeUnknownFields && globalThis.Array.isArray((msg as any).$unknown)) {
+      for (const uf of (msg as any).$unknown as $ob.UnknownField[]) {
+        enc.writeTag(uf.no, uf.wireType);
+        enc.writeRaw(uf.data);
+      }
     }
+  } finally {
+    __visiting.delete(msg);
   }
 }
 
@@ -865,15 +953,28 @@ export function decodeTestEditions2023(
   options?: $ob.BinaryReadOptions,
   startPos = 0,
   endPos = buf.length,
+  dv?: globalThis.DataView,
+  budget?: $ob.DecodeBudget,
 ): TestEditions2023 {
-  const maxDepth = options?.recursionLimit ?? $ob.MaxNestingDepth;
+  const maxDepth = $ob.validateRecursionLimit(options?.recursionLimit);
+  if (depth === 0) {
+    const maxMsgBytes = $ob.validateMaxMessageBytes(options?.maxMessageBytes);
+    if (endPos - startPos > maxMsgBytes) {
+      throw new globalThis.Error(
+        `omnibuf: message size ${endPos - startPos} exceeds maxMessageBytes (${maxMsgBytes})`,
+      );
+    }
+  }
   const readUnknown = options?.readUnknownFields ?? true;
   if (depth > maxDepth) {
     throw new globalThis.Error(
       `omnibuf: nesting depth ${depth} exceeds MaxNestingDepth (${maxDepth})`,
     );
   }
+  const activeBudget = budget ?? $ob.createDecodeBudget(options);
+  activeBudget.consume(1, 64);
   const out: TestEditions2023 = target ?? new TestEditions2023Msg();
+  let unknownFields: $ob.UnknownField[] | null = null;
   if (target !== undefined) {
     if (!(out instanceof TestEditions2023Msg)) {
       globalThis.Object.setPrototypeOf(out, TestEditions2023Msg.prototype);
@@ -900,15 +1001,13 @@ export function decodeTestEditions2023(
       globalThis.Object.assign(out, new TestEditions2023Msg());
       if (globalThis.Object.hasOwn(out, '$unknown')) delete (out as any).$unknown;
     }
+    if (globalThis.Array.isArray((out as any).$unknown)) unknownFields = (out as any).$unknown;
   }
   const n = endPos;
   let pos = startPos;
+  let view = dv;
   const isMerge = options?.merge === true;
   let seenMask = 0;
-  let unknownFields: $ob.UnknownField[] | null =
-    target !== undefined && globalThis.Array.isArray((out as any).$unknown)
-      ? (out as any).$unknown
-      : null;
   while (pos < n) {
     let tag = 0;
     const b0 = buf[pos]!;
@@ -927,6 +1026,7 @@ export function decodeTestEditions2023(
     }
     switch (tag) {
       case 12: {
+        activeBudget.consume(1);
         const nextPos = $ob.validateField0At(buf, pos, 12, depth, maxDepth, n);
         if (nextPos < 0) throw new globalThis.Error('omnibuf: invalid Field #0');
         pos = nextPos;
@@ -976,10 +1076,12 @@ export function decodeTestEditions2023(
           const sLen = sb >>> 1;
           pos += 1;
           if (pos + sLen > n) throw new globalThis.Error('omnibuf: truncated string');
+          activeBudget.consumeBytes(sLen);
           out.explicitString = $ob.decodeUTF8Len(buf, pos, sLen);
           pos += sLen;
         } else {
           const [s, nextPos] = $ob.readLenSlice(buf, pos, 0, n);
+          activeBudget.consumeBytes(s.length);
           out.explicitString = $ob.decodeUTF8(s);
           pos = nextPos;
         }
@@ -987,13 +1089,16 @@ export function decodeTestEditions2023(
       }
       case 75: {
         const [b, nextPos] = $ob.readLenSlice(buf, pos, 0, n);
+        activeBudget.consumeBytes(b.length);
         out.explicitBytes = options?.zeroCopy ? b : b.slice();
         pos = nextPos;
         break;
       }
       case 89: {
         if (n - pos < 8) throw new globalThis.Error('omnibuf: truncated float64');
-        out.explicitDouble = $ob.readFloat64At(buf, pos);
+        if (view === undefined)
+          view = new globalThis.DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        out.explicitDouble = view.getFloat64(pos, true);
         pos += 8;
         break;
       }
@@ -1085,6 +1190,10 @@ export function decodeTestEditions2023(
             doMerge ? (existing ?? undefined) : undefined,
             depth + 1,
             doMerge ? { ...options, merge: true } : options,
+            0,
+            subBytes.length,
+            undefined,
+            activeBudget,
           );
           out.child = decodedSub;
           pos = nextPos;
@@ -1100,6 +1209,8 @@ export function decodeTestEditions2023(
           doMerge ? { ...options, merge: true } : options,
           pos,
           pos + subLen,
+          undefined,
+          activeBudget,
         );
         out.child = decodedSub;
         pos += subLen;
@@ -1127,6 +1238,10 @@ export function decodeTestEditions2023(
             doMerge ? (existing ?? undefined) : undefined,
             depth + 1,
             doMerge ? { ...options, merge: true } : options,
+            0,
+            subBytes.length,
+            undefined,
+            activeBudget,
           );
           out.delimitedChild = decodedSub;
           pos = nextPos;
@@ -1142,6 +1257,8 @@ export function decodeTestEditions2023(
           doMerge ? { ...options, merge: true } : options,
           pos,
           pos + subLen,
+          undefined,
+          activeBudget,
         );
         out.delimitedChild = decodedSub;
         pos += subLen;
@@ -1156,7 +1273,7 @@ export function decodeTestEditions2023(
           );
         const [body, nextPos] = $ob.readLenSlice(buf, pos, 2, n);
         const prev = alreadySeen && globalThis.Array.isArray(out.packedVals) ? out.packedVals : [];
-        const [arr, ok] = $ob.appendSint32ArrBody(prev, body);
+        const [arr, ok] = $ob.appendSint32ArrBody(prev, body, activeBudget);
         if (!ok) throw new globalThis.Error('omnibuf: invalid sint32 array');
         out.packedVals = arr as any;
         pos = nextPos;
@@ -1172,7 +1289,7 @@ export function decodeTestEditions2023(
         const [body, nextPos] = $ob.readLenSlice(buf, pos, 2, n);
         const prev =
           alreadySeen && globalThis.Array.isArray(out.expandedVals) ? out.expandedVals : [];
-        const [arr, ok] = $ob.appendSint32ArrBody(prev, body);
+        const [arr, ok] = $ob.appendSint32ArrBody(prev, body, activeBudget);
         if (!ok) throw new globalThis.Error('omnibuf: invalid sint32 array');
         out.expandedVals = arr as any;
         pos = nextPos;
@@ -1201,6 +1318,7 @@ export function decodeTestEditions2023(
           alreadySeen && out.scores && typeof out.scores === 'object' ? out.scores : {};
         let p = 2 + cn;
         const c = globalThis.Number(count);
+        activeBudget.consume(c, 16);
         for (let i = 0; i < c; i++) {
           let kVal: any;
           let vVal: any;
@@ -1213,10 +1331,12 @@ export function decodeTestEditions2023(
               p += 1;
               if (p + __sl > body.length)
                 throw new globalThis.Error('omnibuf: truncated map string');
+              activeBudget.consumeBytes(__sl);
               kVal = $ob.decodeUTF8(body, p, p + __sl);
               p += __sl;
             } else {
               const [__s, __np] = $ob.readLenSlice(body, p, 0);
+              activeBudget.consumeBytes(__s.length);
               kVal = $ob.decodeUTF8(__s);
               p = __np;
             }
@@ -1282,10 +1402,12 @@ export function decodeTestEditions2023(
           const sLen = sb >>> 1;
           pos += 1;
           if (pos + sLen > n) throw new globalThis.Error('omnibuf: truncated string');
+          activeBudget.consumeBytes(sLen);
           (out as any).choice = { case: 'choiceText', value: $ob.decodeUTF8Len(buf, pos, sLen) };
           pos += sLen;
         } else {
           const [s, nextPos] = $ob.readLenSlice(buf, pos, 0, n);
+          activeBudget.consumeBytes(s.length);
           (out as any).choice = { case: 'choiceText', value: $ob.decodeUTF8(s) };
           pos = nextPos;
         }
@@ -1322,6 +1444,10 @@ export function decodeTestEditions2023(
             doMerge ? (existing ?? undefined) : undefined,
             depth + 1,
             doMerge ? { ...options, merge: true } : options,
+            0,
+            subBytes.length,
+            undefined,
+            activeBudget,
           );
           (out as any).choice = { case: 'choiceChild', value: decodedSub };
           pos = nextPos;
@@ -1338,6 +1464,8 @@ export function decodeTestEditions2023(
           doMerge ? { ...options, merge: true } : options,
           pos,
           pos + subLen,
+          undefined,
+          activeBudget,
         );
         (out as any).choice = { case: 'choiceChild', value: decodedSub };
         pos += subLen;
@@ -1354,8 +1482,10 @@ export function decodeTestEditions2023(
           wt,
           depth,
           maxDepth,
+          activeBudget,
         );
         if (readUnknown) {
+          activeBudget.consume(1, 32 + (pos - valStart));
           if (!unknownFields) unknownFields = [];
           unknownFields.push({
             no: fieldNum,
@@ -1978,7 +2108,7 @@ export class OpaqueTestEditions2023 {
   }
 
   setChoiceInt(val: number | undefined): void {
-    if (val == null && this.getChoiceInt() == null) return;
+    if (val == null && !this.hasChoiceInt()) return;
     this._choiceText = undefined;
     this._choiceFlag = undefined;
     this._choiceChild = undefined;
@@ -2035,7 +2165,7 @@ export class OpaqueTestEditions2023 {
   }
 
   setChoiceText(val: string | undefined): void {
-    if (val == null && this.getChoiceText() == null) return;
+    if (val == null && !this.hasChoiceText()) return;
     this._choiceInt = undefined;
     this._choiceFlag = undefined;
     this._choiceChild = undefined;
@@ -2092,7 +2222,7 @@ export class OpaqueTestEditions2023 {
   }
 
   setChoiceFlag(val: boolean | undefined): void {
-    if (val == null && this.getChoiceFlag() == null) return;
+    if (val == null && !this.hasChoiceFlag()) return;
     this._choiceInt = undefined;
     this._choiceText = undefined;
     this._choiceChild = undefined;
@@ -2208,7 +2338,7 @@ export class OpaqueTestEditions2023 {
   }
 
   setChoiceChild(val: Editions2023Child | null | undefined): void {
-    if (val == null && this.getChoiceChild() == null) return;
+    if (val == null && !this.hasChoiceChild()) return;
     this._choiceInt = undefined;
     this._choiceText = undefined;
     this._choiceFlag = undefined;
@@ -2217,19 +2347,54 @@ export class OpaqueTestEditions2023 {
     this._dirtyMask |= (1 << 14) | (1 << 15) | (1 << 16) | (1 << 17);
   }
 
+  /** @internal */
+  _isDirty(): boolean {
+    if (this._dirtyMask !== 0) return true;
+    if (this._opaque_child?._isDirty()) return true;
+    if (this._opaque_delimitedChild?._isDirty()) return true;
+    if (this._opaque_choiceChild?._isDirty()) return true;
+    return false;
+  }
+
   marshal(options?: $ob.MarshalOptions): globalThis.Uint8Array {
+    let __dirtyNested: globalThis.Map<number, globalThis.Uint8Array> | null = null;
+    if (this._opaque_child?._isDirty()) {
+      if (!__dirtyNested) __dirtyNested = new globalThis.Map();
+      __dirtyNested.set(9, this._opaque_child.marshal());
+    }
+    if (this._opaque_delimitedChild?._isDirty()) {
+      if (!__dirtyNested) __dirtyNested = new globalThis.Map();
+      __dirtyNested.set(10, this._opaque_delimitedChild.marshal());
+    }
+    if (this._opaque_choiceChild?._isDirty()) {
+      if (!__dirtyNested) __dirtyNested = new globalThis.Map();
+      __dirtyNested.set(17, this._opaque_choiceChild.marshal());
+    }
     let outBuf: globalThis.Uint8Array;
-    if (this._dirtyMask !== 0) {
+    let __mask = this._dirtyMask;
+    if (__dirtyNested) {
+      for (const __fn of __dirtyNested.keys()) __mask |= 1 << __fn;
+    }
+    if (__mask !== 0) {
       outBuf = $ob.spliceFields(
         this._raw,
-        this._dirtyMask,
+        __mask,
         17,
         (enc, fnum) => {
+          const __nestedBytes = __dirtyNested?.get(fnum);
+          if (__nestedBytes !== undefined) {
+            enc.writeTag(fnum, $ob.WireSubMsg);
+            enc.writeRawVarint(__nestedBytes.length);
+            enc.writeRaw(__nestedBytes);
+            return;
+          }
           switch (fnum) {
             case 1: {
               const msg = { explicitInt: this._explicitInt } as Partial<TestEditions2023>;
               {
-                const __v = msg.explicitInt ?? msg.explicit_int;
+                const __v =
+                  globalThis.Object.getOwnPropertyDescriptor(msg, 'explicitInt')?.value ??
+                  globalThis.Object.getOwnPropertyDescriptor(msg, 'explicit_int')?.value;
                 if (__v !== undefined && __v !== null) {
                   enc.writeInt(1, globalThis.Number(__v ?? 0) | 0);
                 }
@@ -2239,9 +2404,11 @@ export class OpaqueTestEditions2023 {
             case 2: {
               const msg = { explicitBool: this._explicitBool } as Partial<TestEditions2023>;
               {
-                const __v = msg.explicitBool ?? msg.explicit_bool;
+                const __v =
+                  globalThis.Object.getOwnPropertyDescriptor(msg, 'explicitBool')?.value ??
+                  globalThis.Object.getOwnPropertyDescriptor(msg, 'explicit_bool')?.value;
                 if (__v !== undefined && __v !== null) {
-                  enc.writeBool(2, globalThis.Boolean(__v));
+                  enc.writeBool(2, !!__v);
                 }
               }
               break;
@@ -2249,7 +2416,9 @@ export class OpaqueTestEditions2023 {
             case 3: {
               const msg = { explicitString: this._explicitString } as Partial<TestEditions2023>;
               {
-                const __v = msg.explicitString ?? msg.explicit_string;
+                const __v =
+                  globalThis.Object.getOwnPropertyDescriptor(msg, 'explicitString')?.value ??
+                  globalThis.Object.getOwnPropertyDescriptor(msg, 'explicit_string')?.value;
                 if (__v !== undefined && __v !== null) {
                   enc.writeString(3, __v ?? '');
                 }
@@ -2259,7 +2428,9 @@ export class OpaqueTestEditions2023 {
             case 4: {
               const msg = { explicitBytes: this._explicitBytes } as Partial<TestEditions2023>;
               {
-                const __v = msg.explicitBytes ?? msg.explicit_bytes;
+                const __v =
+                  globalThis.Object.getOwnPropertyDescriptor(msg, 'explicitBytes')?.value ??
+                  globalThis.Object.getOwnPropertyDescriptor(msg, 'explicit_bytes')?.value;
                 if (__v !== undefined && __v !== null) {
                   enc.writeBytes(4, __v ?? new globalThis.Uint8Array(0));
                 }
@@ -2269,7 +2440,9 @@ export class OpaqueTestEditions2023 {
             case 5: {
               const msg = { explicitDouble: this._explicitDouble } as Partial<TestEditions2023>;
               {
-                const __v = msg.explicitDouble ?? msg.explicit_double;
+                const __v =
+                  globalThis.Object.getOwnPropertyDescriptor(msg, 'explicitDouble')?.value ??
+                  globalThis.Object.getOwnPropertyDescriptor(msg, 'explicit_double')?.value;
                 if (__v !== undefined && __v !== null) {
                   enc.writeFloat64(5, __v ?? 0);
                 }
@@ -2279,7 +2452,7 @@ export class OpaqueTestEditions2023 {
             case 6: {
               const msg = { status: this._status } as Partial<TestEditions2023>;
               {
-                const __v = msg.status;
+                const __v = globalThis.Object.getOwnPropertyDescriptor(msg, 'status')?.value;
                 if (__v !== undefined && __v !== null) {
                   enc.writeInt(6, globalThis.Number(__v ?? 0) | 0);
                 }
@@ -2293,7 +2466,7 @@ export class OpaqueTestEditions2023 {
             }
             case 8: {
               const msg = { implicitFlag: this._implicitFlag } as Partial<TestEditions2023>;
-              enc.writeBool(8, globalThis.Boolean(msg.implicitFlag ?? msg.implicit_flag));
+              enc.writeBool(8, !!(msg.implicitFlag ?? msg.implicit_flag));
               break;
             }
             case 9: {
@@ -2301,8 +2474,8 @@ export class OpaqueTestEditions2023 {
               {
                 const subVal = msg.child;
                 if (subVal !== null && subVal !== undefined) {
-                  enc.beginSubMsg(9, minBytesEditions2023Child(subVal));
-                  encodeEditions2023Child(enc, subVal, options);
+                  enc.beginSubMsg(9, minBytesEditions2023Child(subVal, this._depth + 1, undefined));
+                  encodeEditions2023Child(enc, subVal, options, this._depth + 1, undefined);
                   enc.endSubMsg();
                 }
               }
@@ -2313,8 +2486,11 @@ export class OpaqueTestEditions2023 {
               {
                 const subVal = msg.delimitedChild ?? msg.delimited_child;
                 if (subVal !== null && subVal !== undefined) {
-                  enc.beginSubMsg(10, minBytesEditions2023Child(subVal));
-                  encodeEditions2023Child(enc, subVal, options);
+                  enc.beginSubMsg(
+                    10,
+                    minBytesEditions2023Child(subVal, this._depth + 1, undefined),
+                  );
+                  encodeEditions2023Child(enc, subVal, options, this._depth + 1, undefined);
                   enc.endSubMsg();
                 }
               }
@@ -2322,17 +2498,29 @@ export class OpaqueTestEditions2023 {
             }
             case 11: {
               const msg = { packedVals: this._packedVals } as Partial<TestEditions2023>;
+              if (this._depth + 1 > $ob.MaxNestingDepth)
+                throw new globalThis.Error(
+                  `omnibuf: encoding nesting depth ${this._depth + 1} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+                );
               enc.writeSintArr(11, msg.packedVals ?? msg.packed_vals ?? []);
               break;
             }
             case 12: {
               const msg = { expandedVals: this._expandedVals } as Partial<TestEditions2023>;
+              if (this._depth + 1 > $ob.MaxNestingDepth)
+                throw new globalThis.Error(
+                  `omnibuf: encoding nesting depth ${this._depth + 1} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+                );
               enc.writeSintArr(12, msg.expandedVals ?? msg.expanded_vals ?? []);
               break;
             }
             case 13: {
               const msg = { scores: this._scores } as Partial<TestEditions2023>;
               {
+                if (this._depth + 1 > $ob.MaxNestingDepth)
+                  throw new globalThis.Error(
+                    `omnibuf: encoding nesting depth ${this._depth + 1} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+                  );
                 const entries = globalThis.Object.entries(msg.scores ?? {});
                 if (options?.deterministic)
                   entries.sort(([a], [b]) => $ob.compareUTF8Strings(a, b));
@@ -2360,7 +2548,8 @@ export class OpaqueTestEditions2023 {
                       ((msg as any).choice ?? undefined).case === 'choice_int'
                       ? (((msg as any).choice ?? undefined).value as any)
                       : undefined
-                    : ((msg as any).choiceInt ?? (msg as any).choice_int);
+                    : (globalThis.Object.getOwnPropertyDescriptor(msg, 'choiceInt')?.value ??
+                      globalThis.Object.getOwnPropertyDescriptor(msg, 'choice_int')?.value);
                 if (__v !== undefined && __v !== null) {
                   enc.writeInt(14, globalThis.Number(__v ?? 0) | 0);
                 }
@@ -2378,7 +2567,8 @@ export class OpaqueTestEditions2023 {
                       ((msg as any).choice ?? undefined).case === 'choice_text'
                       ? (((msg as any).choice ?? undefined).value as any)
                       : undefined
-                    : ((msg as any).choiceText ?? (msg as any).choice_text);
+                    : (globalThis.Object.getOwnPropertyDescriptor(msg, 'choiceText')?.value ??
+                      globalThis.Object.getOwnPropertyDescriptor(msg, 'choice_text')?.value);
                 if (__v !== undefined && __v !== null) {
                   enc.writeString(15, __v ?? '');
                 }
@@ -2396,9 +2586,10 @@ export class OpaqueTestEditions2023 {
                       ((msg as any).choice ?? undefined).case === 'choice_flag'
                       ? (((msg as any).choice ?? undefined).value as any)
                       : undefined
-                    : ((msg as any).choiceFlag ?? (msg as any).choice_flag);
+                    : (globalThis.Object.getOwnPropertyDescriptor(msg, 'choiceFlag')?.value ??
+                      globalThis.Object.getOwnPropertyDescriptor(msg, 'choice_flag')?.value);
                 if (__v !== undefined && __v !== null) {
-                  enc.writeBool(16, globalThis.Boolean(__v));
+                  enc.writeBool(16, !!__v);
                 }
               }
               break;
@@ -2414,13 +2605,17 @@ export class OpaqueTestEditions2023 {
                       ((msg as any).choice ?? undefined).case === 'choice_child'
                       ? (((msg as any).choice ?? undefined).value as any)
                       : undefined
-                    : ((msg as any).choiceChild ?? (msg as any).choice_child);
+                    : (globalThis.Object.getOwnPropertyDescriptor(msg, 'choiceChild')?.value ??
+                      globalThis.Object.getOwnPropertyDescriptor(msg, 'choice_child')?.value);
                 if (__v !== undefined && __v !== null) {
                   {
                     const subVal = __v;
                     if (subVal !== null && subVal !== undefined) {
-                      enc.beginSubMsg(17, minBytesEditions2023Child(subVal));
-                      encodeEditions2023Child(enc, subVal, options);
+                      enc.beginSubMsg(
+                        17,
+                        minBytesEditions2023Child(subVal, this._depth + 1, undefined),
+                      );
+                      encodeEditions2023Child(enc, subVal, options, this._depth + 1, undefined);
                       enc.endSubMsg();
                     }
                   }

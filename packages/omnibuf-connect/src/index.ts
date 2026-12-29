@@ -167,7 +167,7 @@ export function createConnectCodec<T extends object>(
   };
 }
 
-const omnibufContentTypeRegExp = /^application\/(x-)?omnibuf(?:\s*;.*)?$/;
+const omnibufContentTypeRegExp = /^application\/(x-)?omnibuf(?:\s*;.*)?$/i;
 const matchOmniBufContentType = contentTypeMatcher(omnibufContentTypeRegExp);
 
 /**
@@ -210,7 +210,10 @@ export function createConnectUnaryHandler<Req extends object, Res extends object
     if (!matchOmniBufContentType(ct)) {
       return uResponseUnsupportedMediaType;
     }
-    const isSelfDescribing = ct.startsWith(CONTENT_TYPE_CONNECT_SELF_DESCRIBING);
+    const isSelfDescribing = ct
+      .trim()
+      .toLowerCase()
+      .startsWith(CONTENT_TYPE_CONNECT_SELF_DESCRIBING);
     assertByteStreamRequest(req);
     const bodyBytes = await readAllBytes(req.body, options.readMaxBytes ?? DEFAULT_MAX_BYTES);
 

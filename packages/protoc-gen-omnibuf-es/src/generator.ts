@@ -413,7 +413,13 @@ function mapWireType(type: number): number {
   }
 }
 
-function emitMapPayload(type: number, subMsgSymbol: string | undefined, value: string): string {
+function emitMapPayload(
+  type: number,
+  subMsgSymbol: string | undefined,
+  value: string,
+  depthExpr = 'depth',
+  visitingExpr = '__visiting',
+): string {
   switch (type) {
     case ProtoScalarType.STRING:
       return `enc.writeRawStringPayload(${value});`;
@@ -422,7 +428,7 @@ function emitMapPayload(type: number, subMsgSymbol: string | undefined, value: s
     case ProtoScalarType.BOOL:
       return `enc.writeByte(${value} === true || globalThis.String(${value}) === 'true' ? 1 : 0);`;
     case ProtoScalarType.MESSAGE:
-      return `enc.beginContainer(); if (${value}) encode${subMsgSymbol}(enc, ${value}, options); enc.endContainer();`;
+      return `enc.beginContainer(); if (${value}) encode${subMsgSymbol}(enc, ${value}, options, ${depthExpr} + 2, ${visitingExpr}); enc.endContainer();`;
     case ProtoScalarType.FLOAT:
       return `enc.writeRawFloat32(globalThis.Number(${value}));`;
     case ProtoScalarType.DOUBLE:
@@ -676,6 +682,8 @@ function emitEncodeField(
   objExpr: string,
   indent: string,
   localMeta?: Map<string, LocalMessageMeta>,
+  depthExpr = 'depth',
+  visitingExpr = '__visiting',
 ): string {
   const rawAccess = emitFieldValueAccess(f, objExpr);
 
@@ -685,7 +693,14 @@ function emitEncodeField(
       oneofLocalName: undefined,
       explicitPresence: false,
     };
-    const innerCode = emitEncodeScalarOrSubMsgWithVar(innerField, '__v', `${indent}  `, localMeta);
+    const innerCode = emitEncodeScalarOrSubMsgWithVar(
+      innerField,
+      '__v',
+      `${indent}  `,
+      localMeta,
+      depthExpr,
+      visitingExpr,
+    );
     return [
       `${indent}{`,
       `${indent}  const __v = ${rawAccess};`,
@@ -696,7 +711,7 @@ function emitEncodeField(
     ].join('\n');
   }
 
-  return emitEncodeScalarOrSubMsgWithVar(f, rawAccess, indent, localMeta);
+  return emitEncodeScalarOrSubMsgWithVar(f, rawAccess, indent, localMeta, depthExpr, visitingExpr);
 }
 
 function emitEncodeScalarOrSubMsgWithVar(
@@ -704,6 +719,8 @@ function emitEncodeScalarOrSubMsgWithVar(
   val: string,
   indent: string,
   localMeta?: Map<string, LocalMessageMeta>,
+  depthExpr = 'depth',
+  visitingExpr = '__visiting',
 ): string {
   const num = f.number;
   if (f.isMap) {
@@ -717,48 +734,50 @@ function emitEncodeScalarOrSubMsgWithVar(
           : 'globalThis.BigInt(a) < globalThis.BigInt(b) ? -1 : globalThis.BigInt(a) > globalThis.BigInt(b) ? 1 : 0';
     return [
       `${indent}{`,
+      `${indent}  if (${depthExpr} + 1 > $ob.MaxNestingDepth) throw new globalThis.Error(\`omnibuf: encoding nesting depth \${${depthExpr} + 1} exceeds MaxNestingDepth (\${$ob.MaxNestingDepth})\`);`,
       `${indent}  const entries = globalThis.Object.entries(${val} ?? {});`,
       `${indent}  if (options?.deterministic) entries.sort(([a], [b]) => ${sort});`,
       `${indent}  enc.writeTag(${num}, 14); enc.beginContainer(3 + entries.length * 2);`,
       `${indent}  enc.writeByte(${kw}); enc.writeByte(${vw}); enc.writeRawVarint(entries.length);`,
       `${indent}  for (const [k, v] of entries) {`,
-      `${indent}    ${emitMapPayload(f.mapKeyType, undefined, 'k')}`,
-      `${indent}    ${emitMapPayload(f.mapValType, f.mapValMsgSymbol, 'v')}`,
+      `${indent}    ${emitMapPayload(f.mapKeyType, undefined, 'k', depthExpr, visitingExpr)}`,
+      `${indent}    ${emitMapPayload(f.mapValType, f.mapValMsgSymbol, 'v', depthExpr, visitingExpr)}`,
       `${indent}  }`,
       `${indent}  enc.endContainer();`,
       `${indent}}`,
     ].join('\n');
   }
   if (f.repeated) {
+    const depthCheck = `${indent}if (${depthExpr} + 1 > $ob.MaxNestingDepth) throw new globalThis.Error(\`omnibuf: encoding nesting depth \${${depthExpr} + 1} exceeds MaxNestingDepth (\${$ob.MaxNestingDepth})\`);\n`;
     switch (f.type) {
       case ProtoScalarType.UINT32:
-        return `${indent}enc.writeUint32Arr(${num}, ${val} ?? []);`;
+        return `${depthCheck}${indent}enc.writeUint32Arr(${num}, ${val} ?? []);`;
       case ProtoScalarType.UINT64:
-        return `${indent}enc.writeUintArr(${num}, ${val} ?? []);`;
+        return `${depthCheck}${indent}enc.writeUintArr(${num}, ${val} ?? []);`;
       case ProtoScalarType.INT32:
       case ProtoScalarType.INT64:
       case ProtoScalarType.SINT32:
       case ProtoScalarType.SINT64:
       case ProtoScalarType.ENUM:
-        return `${indent}enc.writeSintArr(${num}, ${val} ?? []);`;
+        return `${depthCheck}${indent}enc.writeSintArr(${num}, ${val} ?? []);`;
       case ProtoScalarType.FIXED32:
-        return `${indent}enc.writeFixed32Arr(${num}, ${val} ?? []);`;
+        return `${depthCheck}${indent}enc.writeFixed32Arr(${num}, ${val} ?? []);`;
       case ProtoScalarType.SFIXED32:
-        return `${indent}enc.writeSfixed32Arr(${num}, ${val} ?? []);`;
+        return `${depthCheck}${indent}enc.writeSfixed32Arr(${num}, ${val} ?? []);`;
       case ProtoScalarType.FIXED64:
-        return `${indent}enc.writeFixed64Arr(${num}, ${val} ?? []);`;
+        return `${depthCheck}${indent}enc.writeFixed64Arr(${num}, ${val} ?? []);`;
       case ProtoScalarType.SFIXED64:
-        return `${indent}enc.writeSfixed64Arr(${num}, ${val} ?? []);`;
+        return `${depthCheck}${indent}enc.writeSfixed64Arr(${num}, ${val} ?? []);`;
       case ProtoScalarType.FLOAT:
-        return `${indent}enc.writeFloat32Arr(${num}, ${val} ?? []);`;
+        return `${depthCheck}${indent}enc.writeFloat32Arr(${num}, ${val} ?? []);`;
       case ProtoScalarType.DOUBLE:
-        return `${indent}enc.writeFloat64Arr(${num}, ${val} ?? []);`;
+        return `${depthCheck}${indent}enc.writeFloat64Arr(${num}, ${val} ?? []);`;
       case ProtoScalarType.BOOL:
-        return `${indent}enc.writeBoolArr(${num}, ${val} ?? []);`;
+        return `${depthCheck}${indent}enc.writeBoolArr(${num}, ${val} ?? []);`;
       case ProtoScalarType.BYTES:
-        return `${indent}enc.writeBytesArr(${num}, ${val} ?? []);`;
+        return `${depthCheck}${indent}enc.writeBytesArr(${num}, ${val} ?? []);`;
       case ProtoScalarType.STRING:
-        return `${indent}enc.writeStringArr(${num}, ${val} ?? []);`;
+        return `${depthCheck}${indent}enc.writeStringArr(${num}, ${val} ?? []);`;
       case ProtoScalarType.MESSAGE: {
         const sub = f.subMsgSymbol!;
         const subMeta = localMeta?.get(sub);
@@ -771,8 +790,10 @@ function emitEncodeScalarOrSubMsgWithVar(
           );
           return [
             `${indent}{`,
+            `${indent}  if (${depthExpr} + 1 > $ob.MaxNestingDepth) throw new globalThis.Error(\`omnibuf: encoding nesting depth \${${depthExpr} + 1} exceeds MaxNestingDepth (\${$ob.MaxNestingDepth})\`);`,
             `${indent}  const arr = ${val} ?? [];`,
             `${indent}  const arrLen = arr.length;`,
+            `${indent}  if (arrLen > 0 && ${depthExpr} + 2 > $ob.MaxNestingDepth) throw new globalThis.Error(\`omnibuf: encoding nesting depth \${${depthExpr} + 2} exceeds MaxNestingDepth (\${$ob.MaxNestingDepth})\`);`,
             `${indent}  enc.beginSubMsgArr(${num}, 6 + arrLen * ${elemEst}, arrLen);`,
             `${indent}  const writeUnknown = options?.writeUnknownFields === true;`,
             `${indent}  let buf = enc.rawBuf;`,
@@ -793,7 +814,7 @@ function emitEncodeScalarOrSubMsgWithVar(
             `${indent}    if (writeUnknown && (item as any).$unknown !== undefined) {`,
             `${indent}      enc.setPos(p);`,
             `${indent}      const lp = enc.beginSmallSubMsgElem(${small.absMaxBytes});`,
-            `${indent}      encode${sub}(enc, item, options);`,
+            `${indent}      encode${sub}(enc, item, options, ${depthExpr} + 2, ${visitingExpr});`,
             `${indent}      enc.endSmallSubMsgElem(lp);`,
             `${indent}      buf = enc.rawBuf;`,
             `${indent}      view = enc.rawView;`,
@@ -813,13 +834,14 @@ function emitEncodeScalarOrSubMsgWithVar(
           const elemEst = 1 + small.typicalMaxBytes;
           return [
             `${indent}{`,
+            `${indent}  if (${depthExpr} + 1 > $ob.MaxNestingDepth) throw new globalThis.Error(\`omnibuf: encoding nesting depth \${${depthExpr} + 1} exceeds MaxNestingDepth (\${$ob.MaxNestingDepth})\`);`,
             `${indent}  const arr = ${val} ?? [];`,
             `${indent}  const arrLen = arr.length;`,
             `${indent}  enc.beginSubMsgArr(${num}, 6 + arrLen * ${elemEst}, arrLen);`,
             `${indent}  for (let i = 0; i < arrLen; i++) {`,
             `${indent}    const item = arr[i];`,
             `${indent}    const lp = enc.beginSmallSubMsgElem(${small.absMaxBytes});`,
-            `${indent}    if (item !== null && item !== undefined) encode${sub}(enc, item, options);`,
+            `${indent}    if (item !== null && item !== undefined) encode${sub}(enc, item, options, ${depthExpr} + 2, ${visitingExpr});`,
             `${indent}    enc.endSmallSubMsgElem(lp);`,
             `${indent}  }`,
             `${indent}  enc.endSubMsgArr();`,
@@ -829,6 +851,7 @@ function emitEncodeScalarOrSubMsgWithVar(
         const staticElemMin = 2 + (subMeta?.staticMinBytes ?? 0);
         return [
           `${indent}{`,
+          `${indent}  if (${depthExpr} + 1 > $ob.MaxNestingDepth) throw new globalThis.Error(\`omnibuf: encoding nesting depth \${${depthExpr} + 1} exceeds MaxNestingDepth (\${$ob.MaxNestingDepth})\`);`,
           `${indent}  const arr = ${val} ?? [];`,
           `${indent}  let arrMin = 6 + arr.length * ${staticElemMin};`,
           `${indent}  let hasLargeElem = false;`,
@@ -837,7 +860,7 @@ function emitEncodeScalarOrSubMsgWithVar(
           `${indent}    for (let i = 0; i < arr.length; i++) {`,
           `${indent}      const item = arr[i];`,
           `${indent}      if (item !== null && item !== undefined) {`,
-          `${indent}        const em = minBytes${sub}(item);`,
+          `${indent}        const em = minBytes${sub}(item, ${depthExpr} + 2, ${visitingExpr});`,
           `${indent}        if (em > 16383) hasLargeElem = true;`,
           `${indent}        arrMin += em;`,
           `${indent}      }`,
@@ -847,9 +870,9 @@ function emitEncodeScalarOrSubMsgWithVar(
           `${indent}  enc.beginSubMsgArr(${num}, arrMin, arr.length);`,
           `${indent}  for (let i = 0; i < arr.length; i++) {`,
           `${indent}    const item = arr[i];`,
-          `${indent}    const elemMin = hasLargeElem && item !== null && item !== undefined ? minBytes${sub}(item) : 0;`,
+          `${indent}    const elemMin = hasLargeElem && item !== null && item !== undefined ? minBytes${sub}(item, ${depthExpr} + 2, ${visitingExpr}) : 0;`,
           `${indent}    enc.beginSubMsgElem(elemMin);`,
-          `${indent}    if (item !== null && item !== undefined) encode${sub}(enc, item, options);`,
+          `${indent}    if (item !== null && item !== undefined) encode${sub}(enc, item, options, ${depthExpr} + 2, ${visitingExpr});`,
           `${indent}    enc.endSubMsgElem();`,
           `${indent}  }`,
           `${indent}  enc.endSubMsgArr();`,
@@ -897,8 +920,8 @@ function emitEncodeScalarOrSubMsgWithVar(
         `${indent}{`,
         `${indent}  const subVal = ${val};`,
         `${indent}  if (subVal !== null && subVal !== undefined) {`,
-        `${indent}    enc.beginSubMsg(${num}, minBytes${sub}(subVal));`,
-        `${indent}    encode${sub}(enc, subVal, options);`,
+        `${indent}    enc.beginSubMsg(${num}, minBytes${sub}(subVal, ${depthExpr} + 1, ${visitingExpr}));`,
+        `${indent}    encode${sub}(enc, subVal, options, ${depthExpr} + 1, ${visitingExpr});`,
         `${indent}    enc.endSubMsg();`,
         `${indent}  }`,
         `${indent}}`,
@@ -968,10 +991,12 @@ function emitDecodeMapEntryInline(
         `${indent}  const __sl = __sb >>> 1;`,
         `${indent}  p += 1;`,
         `${indent}  if (p + __sl > body.length) throw new globalThis.Error('omnibuf: truncated map string');`,
+        `${indent}  activeBudget.consumeBytes(__sl);`,
         `${indent}  ${targetVar} = $ob.decodeUTF8(body, p, p + __sl);`,
         `${indent}  p += __sl;`,
         `${indent}} else {`,
         `${indent}  const [__s, __np] = $ob.readLenSlice(body, p, 0);`,
+        `${indent}  activeBudget.consumeBytes(__s.length);`,
         `${indent}  ${targetVar} = $ob.decodeUTF8(__s); p = __np;`,
         `${indent}}`,
       ].join('\n');
@@ -979,6 +1004,7 @@ function emitDecodeMapEntryInline(
       return [
         `${indent}if (${wtVar} !== 11) throw new globalThis.Error('omnibuf: invalid map bytes wire type');`,
         `${indent}const [__b, __np] = $ob.readLenSlice(body, p, 0);`,
+        `${indent}activeBudget.consumeBytes(__b.length);`,
         `${indent}${targetVar} = options?.zeroCopy ? __b : __b.slice(); p = __np;`,
       ].join('\n');
     case ProtoScalarType.BOOL:
@@ -1056,7 +1082,7 @@ function emitDecodeMapEntryInline(
       return [
         `${indent}if (${wtVar} !== 12) throw new globalThis.Error('omnibuf: invalid map submsg wire type');`,
         `${indent}const [__sub, __np] = $ob.readLenSlice(body, p, 0);`,
-        `${indent}${targetVar} = decode${subMsgSymbol}(__sub, undefined, depth + 2, options); p = __np;`,
+        `${indent}${targetVar} = decode${subMsgSymbol}(__sub, undefined, depth + 2, options, 0, __sub.length, undefined, activeBudget); p = __np;`,
       ].join('\n');
     default:
       return '';
@@ -1080,13 +1106,14 @@ function emitInlineFixedArrDecode(
   const fallbackBody = fallbackAppend
     ? [
         `${indent}  const prev = alreadySeen && globalThis.Array.isArray(${prop}) ? ${prop} : [];`,
-        `${indent}  const [arr, ok] = ${fallbackAppend}(prev, body);`,
+        `${indent}  const [arr, ok] = ${fallbackAppend}(prev, body, activeBudget);`,
         `${indent}  if (!ok) throw new globalThis.Error(${JSON.stringify(errMsg)});`,
         `${indent}  ${prop} = arr;`,
       ]
     : [
         `${indent}  const [elemType, c, startP, ok] = $ob.parseArrayHeader(body);`,
         `${indent}  if (!ok || elemType !== ${elemWT} || body.length - startP !== c * ${elemSize}) throw new globalThis.Error(${JSON.stringify(errMsg)});`,
+        `${indent}  activeBudget.consume(c, 8);`,
         `${indent}  const dst: ${tsElemType}[] = alreadySeen && globalThis.Array.isArray(${prop}) ? ${prop} : [];`,
         `${indent}  const baseIdx = dst.length;`,
         `${indent}  dst.length = baseIdx + c;`,
@@ -1137,6 +1164,7 @@ function emitInlineFixedArrDecode(
     `${indent}}`,
     `${indent}if (count >= 0) {`,
     `${indent}  if (bodyEnd - p !== count * ${elemSize}) throw new globalThis.Error(${JSON.stringify(errMsg)});`,
+    `${indent}  activeBudget.consume(count, 8);`,
     `${indent}  let dst: ${tsElemType}[];`,
     `${indent}  let baseIdx = 0;`,
     `${indent}  if (!alreadySeen) { dst = new globalThis.Array<${tsElemType}>(count); ${prop} = dst; } else {`,
@@ -1191,6 +1219,7 @@ function emitDecodeFieldCaseBody(
       `${indent}const dst: { [key: string]: any } = alreadySeen && ${prop} && typeof ${prop} === 'object' ? ${prop} : {};`,
       `${indent}let p = 2 + cn;`,
       `${indent}const c = globalThis.Number(count);`,
+      `${indent}activeBudget.consume(c, 16);`,
       `${indent}for (let i = 0; i < c; i++) {`,
       `${indent}  let kVal: any;`,
       `${indent}  let vVal: any;`,
@@ -1236,7 +1265,7 @@ function emitDecodeFieldCaseBody(
             `${indent}} else {`,
             `${indent}  const [body, nextPos] = $ob.readLenSlice(buf, pos, 2, n);`,
             `${indent}  const prev = alreadySeen && globalThis.Array.isArray(${prop}) ? ${prop} : [];`,
-            `${indent}  const [arr, ok] = $ob.appendStringArrBody(prev, body);`,
+            `${indent}  const [arr, ok] = $ob.appendStringArrBody(prev, body, activeBudget);`,
             `${indent}  if (!ok) throw new globalThis.Error('omnibuf: invalid string array');`,
             `${indent}  ${prop} = arr; pos = nextPos;`,
             `${indent}  break;`,
@@ -1257,6 +1286,7 @@ function emitDecodeFieldCaseBody(
             `${indent}  }`,
             `${indent}  if (count >= 0) {`,
             `${indent}    if (count > bodyEnd - p) throw new globalThis.Error('omnibuf: invalid string array');`,
+            `${indent}    activeBudget.consume(count, 8);`,
             `${indent}    let dst: string[];`,
             `${indent}    let baseIdx = 0;`,
             `${indent}    if (!alreadySeen) { dst = new globalThis.Array<string>(count); ${prop} = dst; } else {`,
@@ -1271,6 +1301,7 @@ function emitDecodeFieldCaseBody(
             `${indent}          const sLen = sb >>> 1;`,
             `${indent}          p += 1;`,
             `${indent}          if (p + sLen > bodyEnd) throw new globalThis.Error('omnibuf: invalid string array');`,
+            `${indent}          activeBudget.consumeBytes(sLen);`,
             `${indent}          dst[baseIdx + i] = $ob.decodeUTF8Len(buf, p, sLen);`,
             `${indent}          p += sLen;`,
             `${indent}        } else {`,
@@ -1278,6 +1309,7 @@ function emitDecodeFieldCaseBody(
             `${indent}          if (sn === 0 || sLen > globalThis.BigInt(bodyEnd - (p + sn))) throw new globalThis.Error('omnibuf: invalid string array');`,
             `${indent}          p += sn;`,
             `${indent}          const sLenNum = globalThis.Number(sLen);`,
+            `${indent}          activeBudget.consumeBytes(sLenNum);`,
             `${indent}          dst[baseIdx + i] = $ob.decodeUTF8(buf, p, p + sLenNum);`,
             `${indent}          p += sLenNum;`,
             `${indent}        }`,
@@ -1292,7 +1324,7 @@ function emitDecodeFieldCaseBody(
             `${indent}  }`,
             `${indent}}`,
             `${indent}const prev = alreadySeen && globalThis.Array.isArray(${prop}) ? ${prop} : [];`,
-            `${indent}const [arr, ok] = $ob.appendStringArrBody(prev, buf.subarray(pos, bodyEnd));`,
+            `${indent}const [arr, ok] = $ob.appendStringArrBody(prev, buf.subarray(pos, bodyEnd), activeBudget);`,
             `${indent}if (!ok) throw new globalThis.Error('omnibuf: invalid string array');`,
             `${indent}${prop} = arr; pos = bodyEnd;`,
           ].join('\n');
@@ -1300,7 +1332,7 @@ function emitDecodeFieldCaseBody(
           return [
             `${indent}const [body, nextPos] = $ob.readLenSlice(buf, pos, 2, n);`,
             `${indent}const prev = alreadySeen && globalThis.Array.isArray(${prop}) ? ${prop} : [];`,
-            `${indent}const [arr, ok] = $ob.appendBytesArrBody(prev, body, globalThis.Boolean(options?.zeroCopy));`,
+            `${indent}const [arr, ok] = $ob.appendBytesArrBody(prev, body, globalThis.Boolean(options?.zeroCopy), activeBudget);`,
             `${indent}if (!ok) throw new globalThis.Error('omnibuf: invalid bytes array');`,
             `${indent}${prop} = arr; pos = nextPos;`,
           ].join('\n');
@@ -1308,7 +1340,7 @@ function emitDecodeFieldCaseBody(
           return [
             `${indent}const [body, nextPos] = $ob.readLenSlice(buf, pos, 2, n);`,
             `${indent}const prev = alreadySeen && globalThis.Array.isArray(${prop}) ? ${prop} : [];`,
-            `${indent}const [arr, ok] = $ob.appendBoolArrBody(prev, body);`,
+            `${indent}const [arr, ok] = $ob.appendBoolArrBody(prev, body, activeBudget);`,
             `${indent}if (!ok) throw new globalThis.Error('omnibuf: invalid bool array');`,
             `${indent}${prop} = arr; pos = nextPos;`,
           ].join('\n');
@@ -1327,7 +1359,7 @@ function emitDecodeFieldCaseBody(
             `${indent}} else {`,
             `${indent}  const [body, nextPos] = $ob.readLenSlice(buf, pos, 2, n);`,
             `${indent}  const prev = alreadySeen && globalThis.Array.isArray(${prop}) ? ${prop} : [];`,
-            `${indent}  const [arr, ok] = $ob.appendUint32ArrBody(prev, body);`,
+            `${indent}  const [arr, ok] = $ob.appendUint32ArrBody(prev, body, activeBudget);`,
             `${indent}  if (!ok) throw new globalThis.Error('omnibuf: invalid uint32 array');`,
             `${indent}  ${prop} = arr as any; pos = nextPos;`,
             `${indent}  break;`,
@@ -1338,6 +1370,7 @@ function emitDecodeFieldCaseBody(
             `${indent}  const count = buf[pos + 1]! >>> 1;`,
             `${indent}  let p = pos + 2;`,
             `${indent}  if (count > bodyEnd - p) throw new globalThis.Error('omnibuf: invalid uint32 array');`,
+            `${indent}  activeBudget.consume(count, 8);`,
             `${indent}  let dst: number[];`,
             `${indent}  let baseIdx = 0;`,
             `${indent}  if (!alreadySeen) { dst = new globalThis.Array<number>(count); ${prop} = dst as any; } else {`,
@@ -1374,7 +1407,7 @@ function emitDecodeFieldCaseBody(
             `${indent}  break;`,
             `${indent}}`,
             `${indent}const prev = alreadySeen && globalThis.Array.isArray(${prop}) ? ${prop} : [];`,
-            `${indent}const [arr, ok] = $ob.appendUint32ArrBody(prev, buf.subarray(pos, bodyEnd));`,
+            `${indent}const [arr, ok] = $ob.appendUint32ArrBody(prev, buf.subarray(pos, bodyEnd), activeBudget);`,
             `${indent}if (!ok) throw new globalThis.Error('omnibuf: invalid uint32 array');`,
             `${indent}${prop} = arr as any; pos = bodyEnd;`,
           ].join('\n');
@@ -1382,7 +1415,7 @@ function emitDecodeFieldCaseBody(
           return [
             `${indent}const [body, nextPos] = $ob.readLenSlice(buf, pos, 2, n);`,
             `${indent}const prev = alreadySeen && globalThis.Array.isArray(${prop}) ? ${prop} : [];`,
-            `${indent}const [arr, ok] = $ob.appendEnumArrBody(prev, body);`,
+            `${indent}const [arr, ok] = $ob.appendEnumArrBody(prev, body, activeBudget);`,
             `${indent}if (!ok) throw new globalThis.Error('omnibuf: invalid enum array');`,
             `${indent}${prop} = arr as any; pos = nextPos;`,
           ].join('\n');
@@ -1390,7 +1423,7 @@ function emitDecodeFieldCaseBody(
           return [
             `${indent}const [body, nextPos] = $ob.readLenSlice(buf, pos, 2, n);`,
             `${indent}const prev = alreadySeen && globalThis.Array.isArray(${prop}) ? ${prop} : [];`,
-            `${indent}const [arr, ok] = $ob.appendUintArrAutoBody(prev, body);`,
+            `${indent}const [arr, ok] = $ob.appendUintArrAutoBody(prev, body, activeBudget);`,
             `${indent}if (!ok) throw new globalThis.Error('omnibuf: invalid uint64 array');`,
             `${indent}${prop} = arr; pos = nextPos;`,
           ].join('\n');
@@ -1399,7 +1432,7 @@ function emitDecodeFieldCaseBody(
           return [
             `${indent}const [body, nextPos] = $ob.readLenSlice(buf, pos, 2, n);`,
             `${indent}const prev = alreadySeen && globalThis.Array.isArray(${prop}) ? ${prop} : [];`,
-            `${indent}const [arr, ok] = $ob.appendSint32ArrBody(prev, body);`,
+            `${indent}const [arr, ok] = $ob.appendSint32ArrBody(prev, body, activeBudget);`,
             `${indent}if (!ok) throw new globalThis.Error('omnibuf: invalid sint32 array');`,
             `${indent}${prop} = arr as any; pos = nextPos;`,
           ].join('\n');
@@ -1408,7 +1441,7 @@ function emitDecodeFieldCaseBody(
           return [
             `${indent}const [body, nextPos] = $ob.readLenSlice(buf, pos, 2, n);`,
             `${indent}const prev = alreadySeen && globalThis.Array.isArray(${prop}) ? ${prop} : [];`,
-            `${indent}const [arr, ok] = $ob.appendSintArrAutoBody(prev, body);`,
+            `${indent}const [arr, ok] = $ob.appendSintArrAutoBody(prev, body, activeBudget);`,
             `${indent}if (!ok) throw new globalThis.Error('omnibuf: invalid sint array');`,
             `${indent}${prop} = arr as any; pos = nextPos;`,
           ].join('\n');
@@ -1478,7 +1511,7 @@ function emitDecodeFieldCaseBody(
                 `${indent}      if (view === undefined && elemCount > 0) view = new globalThis.DataView(buf.buffer, buf.byteOffset, buf.byteLength);`,
               ]
             : [];
-          const viewArg = subNeedsView ? ', view' : '';
+          const viewArg = subNeedsView ? ', view, activeBudget' : ', undefined, activeBudget';
           return [
             `${indent}if (pos >= n) throw new globalThis.Error('omnibuf: corrupt submsg array');`,
             `${indent}let arrLen = 0;`,
@@ -1498,13 +1531,14 @@ function emitDecodeFieldCaseBody(
             `${indent}  const [arrPayload, nextPos] = $ob.readLenSlice(buf, pos, 2, n);`,
             `${indent}  const [elemCount, ok] = $ob.countSubMsgArrElems(arrPayload);`,
             `${indent}  if (!ok) throw new globalThis.Error('omnibuf: corrupt submsg array');`,
+            `${indent}  activeBudget.consume(elemCount, 8);`,
             `${indent}  const elems = alreadySeen && globalThis.Array.isArray(${prop}) ? ${prop} : [];`,
             `${indent}  let [, , p] = $ob.parseArrayHeader(arrPayload);`,
             `${indent}  for (let i = 0; i < elemCount; i++) {`,
             `${indent}    const [el, en] = $ob.decodeVarintBigInt(arrPayload, p);`,
             `${indent}    p += en;`,
             `${indent}    const elNum = globalThis.Number(el);`,
-            `${indent}    elems.push(decode${sub}(arrPayload, undefined, depth + 2, options, p, p + elNum));`,
+            `${indent}    elems.push(decode${sub}(arrPayload, undefined, depth + 2, options, p, p + elNum, undefined, activeBudget));`,
             `${indent}    p += elNum;`,
             `${indent}  }`,
             `${indent}  ${prop} = elems; pos = nextPos;`,
@@ -1530,6 +1564,7 @@ function emitDecodeFieldCaseBody(
             `${indent}  }`,
             `${indent}  if (elemCount >= 0) {`,
             `${indent}    if (elemCount === 0 ? p !== arrEnd : elemCount > arrEnd - p) throw new globalThis.Error('omnibuf: corrupt submsg array');`,
+            `${indent}    activeBudget.consume(elemCount, 8);`,
             `${indent}    let elems: ${sub}[];`,
             `${indent}    let baseIdx = 0;`,
             `${indent}    if (!alreadySeen) { elems = new globalThis.Array<${sub}>(elemCount); ${prop} = elems; } else {`,
@@ -1575,13 +1610,14 @@ function emitDecodeFieldCaseBody(
             `${indent}const arrPayload = buf.subarray(pos, arrEnd);`,
             `${indent}const [elemCount, ok] = $ob.countSubMsgArrElems(arrPayload);`,
             `${indent}if (!ok) throw new globalThis.Error('omnibuf: corrupt submsg array');`,
+            `${indent}activeBudget.consume(elemCount, 8);`,
             `${indent}const elems = alreadySeen && globalThis.Array.isArray(${prop}) ? ${prop} : [];`,
             `${indent}let [, , p] = $ob.parseArrayHeader(arrPayload);`,
             `${indent}for (let i = 0; i < elemCount; i++) {`,
             `${indent}  const [el, en] = $ob.decodeVarintBigInt(arrPayload, p);`,
             `${indent}  p += en;`,
             `${indent}  const elNum = globalThis.Number(el);`,
-            `${indent}  elems.push(decode${sub}(arrPayload, undefined, depth + 2, options, p, p + elNum));`,
+            `${indent}  elems.push(decode${sub}(arrPayload, undefined, depth + 2, options, p, p + elNum, undefined, activeBudget));`,
             `${indent}  p += elNum;`,
             `${indent}}`,
             `${indent}${prop} = elems; pos = arrEnd;`,
@@ -1717,10 +1753,12 @@ function emitDecodeFieldCaseBody(
         `${indent}  const sLen = sb >>> 1;`,
         `${indent}  pos += 1;`,
         `${indent}  if (pos + sLen > n) throw new globalThis.Error('omnibuf: truncated string');`,
+        `${indent}  activeBudget.consumeBytes(sLen);`,
         `${indent}  ${emitAssignDecodedField(f, '$ob.decodeUTF8Len(buf, pos, sLen)')}`,
         `${indent}  pos += sLen;`,
         `${indent}} else {`,
         `${indent}  const [s, nextPos] = $ob.readLenSlice(buf, pos, 0, n);`,
+        `${indent}  activeBudget.consumeBytes(s.length);`,
         `${indent}  ${emitAssignDecodedField(f, '$ob.decodeUTF8(s)')}`,
         `${indent}  pos = nextPos;`,
         `${indent}}`,
@@ -1728,6 +1766,7 @@ function emitDecodeFieldCaseBody(
     case ProtoScalarType.BYTES:
       return [
         `${indent}const [b, nextPos] = $ob.readLenSlice(buf, pos, 0, n);`,
+        `${indent}activeBudget.consumeBytes(b.length);`,
         `${indent}${emitAssignDecodedField(f, 'options?.zeroCopy ? b : b.slice()')}`,
         `${indent}pos = nextPos;`,
       ].join('\n');
@@ -1778,7 +1817,7 @@ function emitDecodeFieldCaseBody(
     case ProtoScalarType.MESSAGE: {
       const sub = f.subMsgSymbol!;
       const subNeedsView = localMeta?.get(sub)?.needsDataView ?? true;
-      const viewArg = subNeedsView ? ', view' : '';
+      const viewArg = subNeedsView ? ', view, activeBudget' : ', undefined, activeBudget';
       const existingExpr = f.oneofLocalName
         ? `((out as any).${f.oneofLocalName}?.case === ${JSON.stringify(f.localName)} ? (out as any).${f.oneofLocalName}.value : undefined)`
         : prop;
@@ -1800,7 +1839,7 @@ function emitDecodeFieldCaseBody(
         `${indent}  const [subBytes, nextPos] = $ob.readLenSlice(buf, pos, 0, n);`,
         `${indent}  const existing = ${existingExpr};`,
         `${indent}  const doMerge = ${mergeExpr};`,
-        `${indent}  const decodedSub = decode${sub}(subBytes, doMerge ? (existing ?? undefined) : undefined, depth + 1, doMerge ? { ...options, merge: true } : options);`,
+        `${indent}  const decodedSub = decode${sub}(subBytes, doMerge ? (existing ?? undefined) : undefined, depth + 1, doMerge ? { ...options, merge: true } : options, 0, subBytes.length, undefined, activeBudget);`,
         `${indent}  ${emitAssignDecodedField(f, 'decodedSub')}`,
         `${indent}  pos = nextPos;`,
         `${indent}  break;`,
@@ -2666,7 +2705,16 @@ export function generateFileCode(
     lines.push('');
 
     // 4. Single-pass Encoder & fast >16 KiB container size estimator
-    lines.push(`export function minBytes${msgName}(msg: Partial<${msgName}>): number {`);
+    lines.push(
+      `export function minBytes${msgName}(msg: Partial<${msgName}>, depth = 0, visiting?: globalThis.Set<object>): number {`,
+    );
+    lines.push(
+      '  if (depth > $ob.MaxNestingDepth || (visiting !== undefined && visiting.has(msg))) {',
+    );
+    lines.push(
+      "    throw new globalThis.Error('omnibuf: cyclic message reference or nesting depth limit exceeded');",
+    );
+    lines.push('  }');
     lines.push(`  let sz = ${msgMeta.staticMinBytes};`);
     for (const f of fields) {
       if (f.isMap || f.oneofLocalName || f.explicitPresence) continue;
@@ -2714,7 +2762,7 @@ export function generateFileCode(
             const subMeta = localMessageMeta.get(sub);
             if (subMeta?.isLeaf) {
               lines.push(
-                `  { const a = ${val}; if (a !== undefined && a !== null) { for (let i = 0; i < a.length && sz <= 16383; i++) { const el = a[i]; if (el !== null && el !== undefined) sz += 2 + minBytes${sub}(el); } } }`,
+                `  { const a = ${val}; if (a !== undefined && a !== null) { for (let i = 0; i < a.length && sz <= 16383; i++) { const el = a[i]; if (el !== null && el !== undefined) sz += 2 + minBytes${sub}(el, depth + 2, visiting); } } }`,
               );
             } else {
               const elemStatic = 2 + (subMeta?.staticMinBytes ?? 0);
@@ -2735,7 +2783,7 @@ export function generateFileCode(
         const subMeta = localMessageMeta.get(f.subMsgSymbol);
         if (subMeta?.isLeaf) {
           lines.push(
-            `  { const m = ${val}; if (m !== null && m !== undefined) sz += 2 + minBytes${f.subMsgSymbol}(m); }`,
+            `  { const m = ${val}; if (m !== null && m !== undefined) sz += 2 + minBytes${f.subMsgSymbol}(m, depth + 1, visiting); }`,
           );
         }
       }
@@ -2744,19 +2792,49 @@ export function generateFileCode(
     lines.push('}');
     lines.push('');
     lines.push(
-      `export function encode${msgName}(enc: $ob.Encoder, msg: Partial<${msgName}>, options?: $ob.MarshalOptions): void {`,
+      `export function encode${msgName}(enc: $ob.Encoder, msg: Partial<${msgName}>, options?: $ob.MarshalOptions, depth = 0, visiting?: globalThis.Set<object>): void {`,
     );
-    for (const f of fields) {
-      lines.push(emitEncodeField(f, 'msg', '  ', localMessageMeta));
-    }
+    lines.push('  if (depth > $ob.MaxNestingDepth) {');
     lines.push(
-      '  if (options?.writeUnknownFields && globalThis.Array.isArray((msg as any).$unknown)) {',
+      '    throw new globalThis.Error(`omnibuf: encoding nesting depth ${depth} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`);',
     );
-    lines.push('    for (const uf of (msg as any).$unknown as $ob.UnknownField[]) {');
-    lines.push('      enc.writeTag(uf.no, uf.wireType);');
-    lines.push('      enc.writeRaw(uf.data);');
-    lines.push('    }');
     lines.push('  }');
+    if (!msgMeta.isLeaf) {
+      lines.push('  const __visiting = visiting ?? new globalThis.Set<object>();');
+      lines.push('  if (__visiting.has(msg)) {');
+      lines.push(
+        "    throw new globalThis.Error('omnibuf: cyclic message reference detected during encoding');",
+      );
+      lines.push('  }');
+      lines.push('  __visiting.add(msg);');
+      lines.push('  try {');
+      for (const f of fields) {
+        lines.push(emitEncodeField(f, 'msg', '    ', localMessageMeta, 'depth', '__visiting'));
+      }
+      lines.push(
+        '    if (options?.writeUnknownFields && globalThis.Array.isArray((msg as any).$unknown)) {',
+      );
+      lines.push('      for (const uf of (msg as any).$unknown as $ob.UnknownField[]) {');
+      lines.push('        enc.writeTag(uf.no, uf.wireType);');
+      lines.push('        enc.writeRaw(uf.data);');
+      lines.push('      }');
+      lines.push('    }');
+      lines.push('  } finally {');
+      lines.push('    __visiting.delete(msg);');
+      lines.push('  }');
+    } else {
+      for (const f of fields) {
+        lines.push(emitEncodeField(f, 'msg', '  ', localMessageMeta, 'depth', 'visiting'));
+      }
+      lines.push(
+        '  if (options?.writeUnknownFields && globalThis.Array.isArray((msg as any).$unknown)) {',
+      );
+      lines.push('    for (const uf of (msg as any).$unknown as $ob.UnknownField[]) {');
+      lines.push('      enc.writeTag(uf.no, uf.wireType);');
+      lines.push('      enc.writeRaw(uf.data);');
+      lines.push('    }');
+      lines.push('  }');
+    }
     lines.push('}');
     lines.push('');
 
@@ -2786,15 +2864,25 @@ export function generateFileCode(
     const needsSeenSet = seenTrackedFields.some((f) => f.number > 30);
     const needsDataView = msgMeta.needsDataView;
     lines.push(
-      `export function decode${msgName}(buf: globalThis.Uint8Array, target?: ${msgName}, depth = 0, options?: $ob.BinaryReadOptions, startPos = 0, endPos = buf.length, dv?: globalThis.DataView): ${msgName} {`,
+      `export function decode${msgName}(buf: globalThis.Uint8Array, target?: ${msgName}, depth = 0, options?: $ob.BinaryReadOptions, startPos = 0, endPos = buf.length, dv?: globalThis.DataView, budget?: $ob.DecodeBudget): ${msgName} {`,
     );
-    lines.push('  const maxDepth = options?.recursionLimit ?? $ob.MaxNestingDepth;');
+    lines.push('  const maxDepth = $ob.validateRecursionLimit(options?.recursionLimit);');
+    lines.push('  if (depth === 0) {');
+    lines.push('    const maxMsgBytes = $ob.validateMaxMessageBytes(options?.maxMessageBytes);');
+    lines.push('    if (endPos - startPos > maxMsgBytes) {');
+    lines.push(
+      '      throw new globalThis.Error(`omnibuf: message size ${endPos - startPos} exceeds maxMessageBytes (${maxMsgBytes})`);',
+    );
+    lines.push('    }');
+    lines.push('  }');
     lines.push('  const readUnknown = options?.readUnknownFields ?? true;');
     lines.push('  if (depth > maxDepth) {');
     lines.push(
       '    throw new globalThis.Error(`omnibuf: nesting depth ${depth} exceeds MaxNestingDepth (${maxDepth})`);',
     );
     lines.push('  }');
+    lines.push('  const activeBudget = budget ?? $ob.createDecodeBudget(options);');
+    lines.push('  activeBudget.consume(1, 64);');
     lines.push(`  const out: ${msgName} = target ?? new ${msgName}Msg();`);
     lines.push('  let unknownFields: $ob.UnknownField[] | null = null;');
     lines.push('  if (target !== undefined) {');
@@ -2865,6 +2953,7 @@ export function generateFileCode(
     lines.push('    }');
     lines.push('    switch (tag) {');
     lines.push('      case 12: {');
+    lines.push('        activeBudget.consume(1);');
     lines.push('        const nextPos = $ob.validateField0At(buf, pos, 12, depth, maxDepth, n);');
     lines.push("        if (nextPos < 0) throw new globalThis.Error('omnibuf: invalid Field #0');");
     lines.push('        pos = nextPos;');
@@ -2911,9 +3000,10 @@ export function generateFileCode(
     );
     lines.push('        const valStart = pos;');
     lines.push(
-      '        pos = $ob.validateValue(n < buf.length ? buf.subarray(0, n) : buf, pos, wt, depth, maxDepth);',
+      '        pos = $ob.validateValue(n < buf.length ? buf.subarray(0, n) : buf, pos, wt, depth, maxDepth, activeBudget);',
     );
     lines.push('        if (readUnknown) {');
+    lines.push('          activeBudget.consume(1, 32 + (pos - valStart));');
     lines.push('          if (!unknownFields) unknownFields = [];');
     lines.push(
       '          unknownFields.push({ no: fieldNum, wireType: wt, data: buf.subarray(valStart, pos).slice() });',
@@ -3312,7 +3402,9 @@ export function generateFileCode(
       lines.push(
         `            const msg = { ${f.localName}: this.${f.storageProp} } as Partial<${msgName}>;`,
       );
-      lines.push(emitEncodeField(f, 'msg', '            ', localMessageMeta));
+      lines.push(
+        emitEncodeField(f, 'msg', '            ', localMessageMeta, 'this._depth', 'undefined'),
+      );
       lines.push('            break;');
       lines.push('          }');
     }

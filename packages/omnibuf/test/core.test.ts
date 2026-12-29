@@ -90,10 +90,16 @@ import {
   parseMapHeader,
   readBytesView,
   readElem,
+  readNestedString,
+  readNestedStringBytes,
   readSubMsgArrDecoded,
   readTypedMap,
+  resolveEditionFile,
   spliceFields,
   subMsgArrLen,
+  validateMessage,
+  DecodeBudget,
+  MaxNestingDepth,
   WireArray,
   WireBoolFalse,
   WireBytes,
@@ -1381,7 +1387,20 @@ describe('@omnibuf/core - Tier 2 (@bufbuild/protobuf DescMessage) & Tier 3 (Deco
       deepArrNode = { id: i + 1, next: deepArrNode, leaf: null, children: [] };
     }
     // Root (0) -> 31 next hops (31) -> leaf submsg (32) -> vals WireArray (33 > 32)
-    const deepArrPkt = NodeSchema.encode(deepArrNode);
+    assert.throws(() => NodeSchema.encode(deepArrNode), /nesting depth/);
+
+    // Construct the illegal depth-33 wire packet directly to verify decoders reject it
+    const deepArrEnc = new Encoder(256);
+    for (let i = 0; i < 31; i++) {
+      deepArrEnc.beginSubMsg(2);
+    }
+    deepArrEnc.beginSubMsg(3);
+    deepArrEnc.writeUint32Arr(1, [1]);
+    deepArrEnc.endSubMsg();
+    for (let i = 0; i < 31; i++) {
+      deepArrEnc.endSubMsg();
+    }
+    const deepArrPkt = deepArrEnc.finish();
     assert.throws(() => NodeSchema.decode(deepArrPkt), /nesting depth/);
     assert.throws(() => decodeBlind(deepArrPkt), /nesting depth/);
 
@@ -1890,5 +1909,195 @@ describe('@omnibuf/core - Tier 2 (@bufbuild/protobuf DescMessage) & Tier 3 (Deco
     const out2 = slabEnc.endMessage(start2);
     assert.notEqual(out1.buffer, out2.buffer);
     assert.equal(out1[out1.length - 1], 0x5a);
+  });
+
+  it('enforces maxMessageBytes, maxElements, and maxAllocBytes budgets across decoders and validateMessage', () => {
+    const EmptyChildSchema = defineMessage('test.EmptyChild', {
+      id: { fieldNum: 1, type: 'uint32' },
+    });
+    const ContainerSchema = defineMessage('test.Container', {
+      items: { fieldNum: 1, type: 'submsg[]', subSchema: () => EmptyChildSchema },
+    });
+
+    // Build a compact packet with 500 empty submessages (~505 bytes on wire)
+    const enc = new Encoder(1024);
+    enc.beginSubMsgArr(1, 0, 500);
+    for (let i = 0; i < 500; i++) {
+      enc.beginSubMsgElem();
+      enc.endSubMsgElem();
+    }
+    enc.endSubMsgArr();
+    const pkt = enc.finish();
+
+    // 1. maxMessageBytes rejects oversized packets
+    assert.throws(
+      () => ContainerSchema.decode(pkt, undefined, 0, { maxMessageBytes: 64 }),
+      /maxMessageBytes/,
+    );
+    assert.throws(() => decodeBlind(pkt, { maxMessageBytes: 64 }), /maxMessageBytes/);
+
+    // 2. maxElements rejects cumulative element floods
+    assert.throws(
+      () => ContainerSchema.decode(pkt, undefined, 0, { maxElements: 100 }),
+      /allocation limit exceeded/,
+    );
+    assert.throws(() => decodeBlind(pkt, { maxElements: 100 }), /allocation limit exceeded/);
+    assert.throws(
+      () => validateMessage(pkt, 0, MaxNestingDepth, new DecodeBudget(100, 1024 * 1024)),
+      /allocation limit exceeded/,
+    );
+
+    // 3. maxAllocBytes rejects empty-submessage amplification even with higher maxElements
+    assert.throws(
+      () => ContainerSchema.decode(pkt, undefined, 0, { maxElements: 10000, maxAllocBytes: 4096 }),
+      /allocation limit exceeded/,
+    );
+    assert.throws(
+      () => decodeBlind(pkt, { maxElements: 10000, maxAllocBytes: 4096 }),
+      /allocation limit exceeded/,
+    );
+
+    // 4. Sufficient budget decodes cleanly
+    const okDecoded = ContainerSchema.decode(pkt, undefined, 0, {
+      maxElements: 2000,
+      maxAllocBytes: 256 * 1024,
+    }) as { items: unknown[] };
+    assert.equal(okDecoded.items.length, 500);
+  });
+
+  it('rejects invalid recursionLimit values (NaN, Infinity, 0, >MaxNestingDepth) with RangeError', () => {
+    const SimpleSchema = defineMessage('test.Simple', {
+      id: { fieldNum: 1, type: 'uint32' },
+    });
+    const pkt = SimpleSchema.encode({ id: 7 });
+
+    for (const bad of [
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      0,
+      -1,
+      1.5,
+      33,
+      1000,
+    ]) {
+      assert.throws(
+        () => SimpleSchema.decode(pkt, undefined, 0, { recursionLimit: bad }),
+        RangeError,
+      );
+      assert.throws(() => validateMessage(pkt, 0, bad), RangeError);
+    }
+  });
+
+  it('rejects cyclic JS objects cleanly in encode, toBinary, clone, and equals while allowing DAGs', () => {
+    interface NodeMsg extends Message<'test.CycleNode'> {
+      id: number;
+      child?: NodeMsg | null;
+      list: NodeMsg[];
+      sibling?: NodeMsg | null;
+    }
+    const NodeSchema: ReturnType<typeof defineMessage<NodeMsg, 'test.CycleNode'>> = defineMessage<
+      NodeMsg,
+      'test.CycleNode'
+    >('test.CycleNode', {
+      id: { fieldNum: 1, type: 'uint32' },
+      child: { fieldNum: 2, type: 'submsg', optional: true, subSchema: () => NodeSchema },
+      list: { fieldNum: 3, type: 'submsg[]', subSchema: () => NodeSchema },
+      sibling: { fieldNum: 4, type: 'submsg', optional: true, subSchema: () => NodeSchema },
+    });
+
+    const cyclicA = create(NodeSchema, { id: 1 });
+    cyclicA.child = cyclicA;
+
+    assert.throws(() => NodeSchema.encode(cyclicA), /cyclic|depth/);
+    assert.throws(() => toBinary(NodeSchema, cyclicA), /cyclic|depth/);
+    assert.throws(() => toBinary(NodeSchema, cyclicA, { selfDescribing: true }), /cyclic|depth/);
+    assert.throws(() => clone(NodeSchema, cyclicA), /cyclic|depth/);
+
+    const cyclicB = create(NodeSchema, { id: 1 });
+    cyclicB.child = cyclicB;
+    assert.throws(() => equals(NodeSchema, cyclicA, cyclicB), /cyclic|depth/);
+
+    // Repeated list cycle
+    const listCyclic = create(NodeSchema, { id: 2 });
+    listCyclic.list = [listCyclic];
+    assert.throws(() => NodeSchema.encode(listCyclic), /cyclic|depth/);
+
+    // Non-cyclic DAG (same shared child referenced twice) must succeed
+    const sharedLeaf = create(NodeSchema, { id: 99 });
+    const dag = create(NodeSchema, { id: 1, child: sharedLeaf, sibling: sharedLeaf });
+    const dagWire = toBinary(NodeSchema, dag);
+    const dagDecoded = fromBinary(NodeSchema, dagWire);
+    assert.equal(dagDecoded.child?.id, 99);
+    assert.equal(dagDecoded.sibling?.id, 99);
+    const dagCloned = clone(NodeSchema, dag);
+    assert.equal(equals(NodeSchema, dag, dagCloned), true);
+  });
+
+  it('rejects corrupt trailing submessage segments in readNestedStringBytes', () => {
+    // Segment 1: valid submsg field #9 containing string field #3 = "Frankfurt"
+    const seg1 = new Encoder(32);
+    seg1.beginSubMsg(9);
+    seg1.writeString(3, 'Frankfurt');
+    seg1.endSubMsg();
+    const validPkt = seg1.finish();
+    assert.deepEqual(readNestedString(validPkt, 9, 3), ['Frankfurt', true]);
+
+    // Segment 2 (valid, without field #3): should preserve "Frankfurt"
+    const seg2Empty = new Encoder(16);
+    seg2Empty.beginSubMsg(9);
+    seg2Empty.writeUint(1, 42);
+    seg2Empty.endSubMsg();
+    const mergedValid = concatMessages(validPkt, seg2Empty.finish());
+    assert.deepEqual(readNestedString(mergedValid, 9, 3), ['Frankfurt', true]);
+
+    // Segment 2 (corrupt truncated tag inside submsg): must fail with [empty, false]
+    const seg2Corrupt = new Encoder(16);
+    seg2Corrupt.writeTag(9, WireSubMsg);
+    seg2Corrupt.writeRawVarint(1);
+    seg2Corrupt.writeByte(0x02); // truncated 2-byte tag
+    const mergedCorrupt = concatMessages(validPkt, seg2Corrupt.finish());
+    const [b1, ok1] = readNestedStringBytes(mergedCorrupt, 9, 3);
+    assert.equal(ok1, false);
+    assert.equal(b1.length, 0);
+
+    // Segment 2 (invalid UTF-8 in target string field #3): must fail with [empty, false]
+    const seg2BadUtf8 = new Encoder(16);
+    seg2BadUtf8.beginSubMsg(9);
+    seg2BadUtf8.writeTag(3, WireString);
+    seg2BadUtf8.writeRawVarint(3);
+    seg2BadUtf8.writeRaw(Uint8Array.from([0xed, 0xa0, 0x80])); // UTF-16 surrogate
+    seg2BadUtf8.endSubMsg();
+    const mergedBadUtf8 = concatMessages(validPkt, seg2BadUtf8.finish());
+    const [b2, ok2] = readNestedStringBytes(mergedBadUtf8, 9, 3);
+    assert.equal(ok2, false);
+    assert.equal(b2.length, 0);
+  });
+
+  it('enforces MaxNestingDepth when loading deeply nested JSON FileDescriptorSet messages', () => {
+    let deepest: { name: string; nestedType?: unknown[] } = { name: 'Leaf' };
+    for (let i = 0; i <= MaxNestingDepth; i++) {
+      deepest = { name: `Level${i}`, nestedType: [deepest] };
+    }
+    const fds: FileDescriptorSetJSON = {
+      file: [
+        {
+          name: 'deep.proto',
+          package: 'deep',
+          syntax: 'proto3',
+          messageType: [deepest],
+        },
+      ],
+    };
+    assert.throws(() => new DescriptorRegistry(fds), /MaxNestingDepth/);
+
+    const editionsFile = {
+      name: 'deep_editions.proto',
+      package: 'deep',
+      syntax: 'editions',
+      edition: 'EDITION_2023',
+      messageType: [deepest],
+    };
+    assert.throws(() => resolveEditionFile(editionsFile), /MaxNestingDepth/);
   });
 });

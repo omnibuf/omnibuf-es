@@ -751,7 +751,13 @@ export class DescriptorRegistry {
       desc: DescriptorProtoJSON,
       syntax: string,
       pkg: string,
+      depth = 0,
     ) => {
+      if (depth > MaxNestingDepth) {
+        throw new Error(
+          `omnibuf: FileDescriptorSet message nesting depth ${depth} exceeds MaxNestingDepth (${MaxNestingDepth})`,
+        );
+      }
       if ((desc.extension ?? []).some((ext) => !isDescriptorOptionExtension(ext))) {
         throw new Error(`omnibuf: proto2 extensions are not supported (${desc.name ?? prefix})`);
       }
@@ -760,7 +766,7 @@ export class DescriptorRegistry {
       syntaxMap.set(fullName, syntax);
       pkgMap.set(fullName, pkg);
       for (const nested of desc.nestedType ?? []) {
-        registerRecursive(fullName, nested, syntax, pkg);
+        registerRecursive(fullName, nested, syntax, pkg, depth + 1);
       }
     };
 

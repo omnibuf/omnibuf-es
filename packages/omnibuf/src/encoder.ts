@@ -134,6 +134,9 @@ export class Encoder {
     const endPos = this.pos;
     const len = endPos - startPos;
     if (this.buf.length > MAX_RETAINED_SLAB && startPos === 0 && len * 2 >= this.buf.length) {
+      if (endPos < this.buf.length) {
+        this.buf.fill(0, endPos);
+      }
       const out = this.buf.subarray(0, endPos);
       this.setBuf(new Uint8Array(8192));
       this.pos = 0;

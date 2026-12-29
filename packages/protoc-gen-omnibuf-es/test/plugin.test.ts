@@ -806,10 +806,10 @@ it('generated codecs enforce Spec §10 container depth, empty map headers, 32-bi
     const badEmptyMap = new Uint8Array([(((3 << 4) | 14) << 1) | 1, 0x07, 10, 10, 0x01]);
     assert.throws(() => mod.decodeHolder(badEmptyMap), /map/i);
 
-    // 4. Container depth: recursionLimit = 0 rejects repeated/map at depth 1; recursionLimit = 1 rejects submsg element at depth 2
+    // 4. Container depth: recursionLimit = 0 rejected as RangeError; recursionLimit = 1 rejects submsg element at depth 2
     assert.throws(
       () => mod.decodeHolder(wrappedBytes, undefined, 0, { recursionLimit: 0 }),
-      /nesting depth/,
+      RangeError,
     );
     assert.throws(
       () => mod.decodeHolder(wrappedBytes, undefined, 0, { recursionLimit: 1 }),
@@ -1198,12 +1198,27 @@ describe('@omnibuf/protoc-gen-omnibuf-es - Generated Codec & Opaque Invariants',
   it('propagates depth + 1 in generated Opaque sub-message getters', async () => {
     const { mod, content, cleanup } = await compileAndImportGenerated(EDGE_CASES_FDS);
     try {
-      // Build a packet nested to MaxNestingDepth + 1 (33 nested child sub-messages)
+      // Build a cyclic and depth-33 Node object: encoder must reject both cleanly
+      const cyclicNode: Record<string, unknown> = { leaf: 1 };
+      cyclicNode.child = cyclicNode;
+      assert.throws(() => mod.marshalNodeOmniBuf(cyclicNode), /cyclic|depth/i);
+
       let nested: Record<string, unknown> = { leaf: 7 };
       for (let i = 0; i < MaxNestingDepth + 1; i++) {
         nested = { child: nested };
       }
-      const deepBytes: Uint8Array = mod.marshalNodeOmniBuf(nested);
+      assert.throws(() => mod.marshalNodeOmniBuf(nested), /depth/i);
+
+      // Build raw wire packet nested to MaxNestingDepth + 1 (33 nested child sub-messages)
+      const deepEnc = new Encoder(256);
+      for (let i = 0; i < MaxNestingDepth + 1; i++) {
+        deepEnc.beginSubMsg(1);
+      }
+      deepEnc.writeUint(2, 7);
+      for (let i = 0; i < MaxNestingDepth + 1; i++) {
+        deepEnc.endSubMsg();
+      }
+      const deepBytes: Uint8Array = deepEnc.finish();
 
       // Direct decode rejects depth > MaxNestingDepth
       assert.throws(() => mod.decodeNode(deepBytes), /MaxNestingDepth|nesting depth/i);
@@ -1328,8 +1343,17 @@ describe('@omnibuf/protoc-gen-omnibuf-es - Generated Codec & Opaque Invariants',
       for (let i = 0; i < MaxNestingDepth - 1; i++) {
         chain = { child: chain };
       }
+      const chainBytes: Uint8Array = mod.marshalNodeOmniBuf(chain);
+      assert.throws(() => mod.marshalNodeOmniBuf({ children: [chain] }), /depth/i);
+      assert.throws(() => mod.marshalNodeOmniBuf({ childMap: { a: chain } }), /depth/i);
 
-      const arrBytes: Uint8Array = mod.marshalNodeOmniBuf({ children: [chain] });
+      const arrEnc = new Encoder(256);
+      arrEnc.beginSubMsgArr(3, 0, 1);
+      arrEnc.beginSubMsgElem();
+      arrEnc.writeRaw(chainBytes);
+      arrEnc.endSubMsgElem();
+      arrEnc.endSubMsgArr();
+      const arrBytes: Uint8Array = arrEnc.finish();
       assert.throws(() => mod.decodeNode(arrBytes), /MaxNestingDepth|nesting depth/i);
       const opArr = new mod.OpaqueNode(arrBytes);
       assert.throws(
@@ -1338,7 +1362,17 @@ describe('@omnibuf/protoc-gen-omnibuf-es - Generated Codec & Opaque Invariants',
         'OpaqueNode.getChildren() must pass depth + 2',
       );
 
-      const mapBytes: Uint8Array = mod.marshalNodeOmniBuf({ childMap: { a: chain } });
+      const mapEnc = new Encoder(256);
+      mapEnc.writeTag(4, 14);
+      mapEnc.beginContainer();
+      mapEnc.writeByte(WireString);
+      mapEnc.writeByte(WireSubMsg);
+      mapEnc.writeRawVarint(1);
+      mapEnc.writeRawStringPayload('a');
+      mapEnc.writeRawVarint(chainBytes.length);
+      mapEnc.writeRaw(chainBytes);
+      mapEnc.endContainer();
+      const mapBytes: Uint8Array = mapEnc.finish();
       assert.throws(() => mod.decodeNode(mapBytes), /MaxNestingDepth|nesting depth/i);
       const opMap = new mod.OpaqueNode(mapBytes);
       assert.throws(

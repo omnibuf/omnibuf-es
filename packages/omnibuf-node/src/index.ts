@@ -75,11 +75,11 @@ export const NodeBufferStringCodec: StringCodec = {
 
 const EMPTY_BYTES = new Uint8Array(0);
 
-// Automatically install NodeBufferStringCodec and uninitialized slab allocator when @omnibuf/node is imported
+// Automatically install NodeBufferStringCodec and zero-initialized allocator when @omnibuf/node is imported
 setStringCodec(NodeBufferStringCodec);
 setBufferAllocator((len: number): Uint8Array => {
   if (len <= 0) return EMPTY_BYTES;
-  const b = Buffer.allocUnsafe(len);
+  const b = Buffer.alloc(len);
   return new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
 });
 

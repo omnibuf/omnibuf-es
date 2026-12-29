@@ -1,4 +1,6 @@
 import {
+  DecodeBudget,
+  DefaultMaxMessageBytes,
   MaxNestingDepth,
   WireArray,
   WireBoolFalse,
@@ -17,9 +19,11 @@ import {
   WireSubMsg,
   WireUint,
   assertValidUTF8,
+  createDecodeBudget,
   decodeVarintBigInt,
   skipValue,
   validateField0At,
+  validateRecursionLimit,
 } from './wire.js';
 
 /** Validate headers even when an empty map has no entries to inspect. */
@@ -153,6 +157,7 @@ function validateContainerEntryInRange(
   wt: number,
   depth: number,
   limit: number,
+  budget?: DecodeBudget,
 ): number {
   if (wt === WireBoolFalse) {
     if (p >= end || (data[p]! !== 0 && data[p]! !== 1)) {
@@ -197,11 +202,11 @@ function validateContainerEntryInRange(
     } else {
       [subStart, subEnd] = readLenBounds(data, p, end, 0);
     }
-    validateMessageRange(data, subStart, subEnd, depth + 1, limit);
+    validateMessageRange(data, subStart, subEnd, depth + 1, limit, budget);
     return subEnd;
   }
   if (wt === WireArray || wt === WireMap) {
-    return validateValueRange(data, p, end, wt, depth, limit);
+    return validateValueRange(data, p, end, wt, depth, limit, budget);
   }
   return skipSimpleValueInRange(data, p, end, wt);
 }
@@ -213,6 +218,7 @@ function validateValueRange(
   wt: number,
   depth: number,
   limit: number,
+  budget?: DecodeBudget,
 ): number {
   if (depth > limit) throw new Error(`omnibuf: nesting depth exceeds ${limit}`);
   if (wt === WireString) {
@@ -252,7 +258,7 @@ function validateValueRange(
     } else {
       [subStart, subEnd] = readLenBounds(data, pos, end, 0);
     }
-    validateMessageRange(data, subStart, subEnd, depth + 1, limit);
+    validateMessageRange(data, subStart, subEnd, depth + 1, limit, budget);
     return subEnd;
   }
   if (wt === WireArray) {
@@ -300,6 +306,7 @@ function validateValueRange(
     const remaining = bodyEnd - p;
     if (elemType === WireBoolFalse) {
       if (remaining !== count) throw new Error('omnibuf: invalid WireArray bool length');
+      budget?.consume(count);
       for (let i = 0; i < count; i++) {
         const b = data[p + i]!;
         if (b !== 0 && b !== 1) throw new Error('omnibuf: invalid WireArray bool byte');
@@ -310,19 +317,22 @@ function validateValueRange(
       if (remaining !== count * 4) {
         throw new Error('omnibuf: invalid WireArray 32-bit element byte length');
       }
+      budget?.consume(count);
       return bodyEnd;
     }
     if (elemType === WireFixed64 || elemType === WireSfixed64 || elemType === WireFloat64) {
       if (remaining !== count * 8) {
         throw new Error('omnibuf: invalid WireArray 64-bit element byte length');
       }
+      budget?.consume(count);
       return bodyEnd;
     }
     if (count === 0 ? remaining !== 0 : count > remaining) {
       throw new Error('omnibuf: invalid array header');
     }
+    budget?.consume(count);
     for (let i = 0; i < count; i++) {
-      p = validateContainerEntryInRange(data, p, bodyEnd, elemType, depth + 1, limit);
+      p = validateContainerEntryInRange(data, p, bodyEnd, elemType, depth + 1, limit, budget);
     }
     if (p !== bodyEnd) throw new Error('omnibuf: trailing WireArray bytes');
     return bodyEnd;
@@ -354,9 +364,10 @@ function validateValueRange(
     if (p > bodyEnd || (count === 0 ? bodyEnd !== p : count > (bodyEnd - p) >>> 1)) {
       throw new Error('omnibuf: invalid map header');
     }
+    budget?.consume(count);
     for (let i = 0; i < count; i++) {
-      p = validateContainerEntryInRange(data, p, bodyEnd, key, depth + 1, limit);
-      p = validateContainerEntryInRange(data, p, bodyEnd, value, depth + 1, limit);
+      p = validateContainerEntryInRange(data, p, bodyEnd, key, depth + 1, limit, budget);
+      p = validateContainerEntryInRange(data, p, bodyEnd, value, depth + 1, limit, budget);
     }
     if (p !== bodyEnd) throw new Error('omnibuf: trailing WireMap bytes');
     return bodyEnd;
@@ -371,8 +382,10 @@ function validateMessageRange(
   end: number,
   depth: number,
   limit: number,
+  budget?: DecodeBudget,
 ): void {
   if (depth > limit) throw new Error(`omnibuf: nesting depth exceeds ${limit}`);
+  budget?.consume(1);
   let pos = start;
   while (pos < end) {
     let fnum: number;
@@ -397,11 +410,12 @@ function validateMessageRange(
     }
     if (fnum === 0) {
       if (wt !== WireSubMsg) throw new Error('omnibuf: invalid Field #0 wire type');
+      budget?.consume(1);
       const nextPos = validateField0At(data, pos, wt, depth, limit, end);
       if (nextPos < 0) throw new Error('omnibuf: invalid Field #0');
       pos = nextPos;
     } else {
-      pos = validateValueRange(data, pos, end, wt, depth, limit);
+      pos = validateValueRange(data, pos, end, wt, depth, limit, budget);
     }
   }
 }
@@ -413,10 +427,24 @@ export function validateValue(
   wt: number,
   depth = 0,
   limit = MaxNestingDepth,
+  budget?: DecodeBudget,
 ): number {
-  return validateValueRange(data, pos, data.length, wt, depth, limit);
+  const validLimit = validateRecursionLimit(limit);
+  return validateValueRange(data, pos, data.length, wt, depth, validLimit, budget);
 }
 
-export function validateMessage(data: Uint8Array, depth = 0, limit = MaxNestingDepth): void {
-  validateMessageRange(data, 0, data.length, depth, limit);
+export function validateMessage(
+  data: Uint8Array,
+  depth = 0,
+  limit = MaxNestingDepth,
+  budget?: DecodeBudget,
+): void {
+  const validLimit = validateRecursionLimit(limit);
+  if (depth === 0 && !budget && data.length > DefaultMaxMessageBytes) {
+    throw new Error(
+      `omnibuf: message size ${data.length} exceeds maxMessageBytes (${DefaultMaxMessageBytes})`,
+    );
+  }
+  const activeBudget = budget ?? createDecodeBudget();
+  validateMessageRange(data, 0, data.length, depth, validLimit, activeBudget);
 }

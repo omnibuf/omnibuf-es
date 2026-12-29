@@ -44,8 +44,15 @@ export function createLocation(init?: $ob.MessageInitShape<typeof LocationSchema
   return LocationSchema.create(init);
 }
 
-export function minBytesLocation(msg: Partial<Location>): number {
-  let sz = 12;
+export function minBytesLocation(
+  msg: Partial<Location>,
+  depth = 0,
+  visiting?: globalThis.Set<object>,
+): number {
+  if (depth > $ob.MaxNestingDepth || (visiting !== undefined && visiting.has(msg))) {
+    throw new globalThis.Error('omnibuf: cyclic message reference or nesting depth limit exceeded');
+  }
+  let sz = 18;
   {
     const s = msg.region;
     if (typeof s === 'string') sz += s.length;
@@ -65,7 +72,14 @@ export function encodeLocation(
   enc: $ob.Encoder,
   msg: Partial<Location>,
   options?: $ob.MarshalOptions,
+  depth = 0,
+  visiting?: globalThis.Set<object>,
 ): void {
+  if (depth > $ob.MaxNestingDepth) {
+    throw new globalThis.Error(
+      `omnibuf: encoding nesting depth ${depth} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+    );
+  }
   enc.writeString(1, msg.region ?? '');
   enc.writeString(2, msg.datacenter ?? '');
   enc.writeString(3, msg.city ?? '');
@@ -106,15 +120,28 @@ export function decodeLocation(
   options?: $ob.BinaryReadOptions,
   startPos = 0,
   endPos = buf.length,
+  dv?: globalThis.DataView,
+  budget?: $ob.DecodeBudget,
 ): Location {
-  const maxDepth = options?.recursionLimit ?? $ob.MaxNestingDepth;
+  const maxDepth = $ob.validateRecursionLimit(options?.recursionLimit);
+  if (depth === 0) {
+    const maxMsgBytes = $ob.validateMaxMessageBytes(options?.maxMessageBytes);
+    if (endPos - startPos > maxMsgBytes) {
+      throw new globalThis.Error(
+        `omnibuf: message size ${endPos - startPos} exceeds maxMessageBytes (${maxMsgBytes})`,
+      );
+    }
+  }
   const readUnknown = options?.readUnknownFields ?? true;
   if (depth > maxDepth) {
     throw new globalThis.Error(
       `omnibuf: nesting depth ${depth} exceeds MaxNestingDepth (${maxDepth})`,
     );
   }
+  const activeBudget = budget ?? $ob.createDecodeBudget(options);
+  activeBudget.consume(1, 64);
   const out: Location = target ?? new LocationMsg();
+  let unknownFields: $ob.UnknownField[] | null = null;
   if (target !== undefined) {
     if (!(out instanceof LocationMsg)) {
       globalThis.Object.setPrototypeOf(out, LocationMsg.prototype);
@@ -123,13 +150,11 @@ export function decodeLocation(
       globalThis.Object.assign(out, new LocationMsg());
       if (globalThis.Object.hasOwn(out, '$unknown')) delete (out as any).$unknown;
     }
+    if (globalThis.Array.isArray((out as any).$unknown)) unknownFields = (out as any).$unknown;
   }
   const n = endPos;
   let pos = startPos;
-  let unknownFields: $ob.UnknownField[] | null =
-    target !== undefined && globalThis.Array.isArray((out as any).$unknown)
-      ? (out as any).$unknown
-      : null;
+  let view = dv;
   while (pos < n) {
     let tag = 0;
     const b0 = buf[pos]!;
@@ -148,6 +173,7 @@ export function decodeLocation(
     }
     switch (tag) {
       case 12: {
+        activeBudget.consume(1);
         const nextPos = $ob.validateField0At(buf, pos, 12, depth, maxDepth, n);
         if (nextPos < 0) throw new globalThis.Error('omnibuf: invalid Field #0');
         pos = nextPos;
@@ -160,10 +186,12 @@ export function decodeLocation(
           const sLen = sb >>> 1;
           pos += 1;
           if (pos + sLen > n) throw new globalThis.Error('omnibuf: truncated string');
+          activeBudget.consumeBytes(sLen);
           out.region = $ob.decodeUTF8Len(buf, pos, sLen);
           pos += sLen;
         } else {
           const [s, nextPos] = $ob.readLenSlice(buf, pos, 0, n);
+          activeBudget.consumeBytes(s.length);
           out.region = $ob.decodeUTF8(s);
           pos = nextPos;
         }
@@ -176,10 +204,12 @@ export function decodeLocation(
           const sLen = sb >>> 1;
           pos += 1;
           if (pos + sLen > n) throw new globalThis.Error('omnibuf: truncated string');
+          activeBudget.consumeBytes(sLen);
           out.datacenter = $ob.decodeUTF8Len(buf, pos, sLen);
           pos += sLen;
         } else {
           const [s, nextPos] = $ob.readLenSlice(buf, pos, 0, n);
+          activeBudget.consumeBytes(s.length);
           out.datacenter = $ob.decodeUTF8(s);
           pos = nextPos;
         }
@@ -192,10 +222,12 @@ export function decodeLocation(
           const sLen = sb >>> 1;
           pos += 1;
           if (pos + sLen > n) throw new globalThis.Error('omnibuf: truncated string');
+          activeBudget.consumeBytes(sLen);
           out.city = $ob.decodeUTF8Len(buf, pos, sLen);
           pos += sLen;
         } else {
           const [s, nextPos] = $ob.readLenSlice(buf, pos, 0, n);
+          activeBudget.consumeBytes(s.length);
           out.city = $ob.decodeUTF8(s);
           pos = nextPos;
         }
@@ -233,13 +265,17 @@ export function decodeLocation(
       }
       case 88: {
         if (n - pos < 4) throw new globalThis.Error('omnibuf: truncated float32');
-        out.latitude = $ob.readFloat32At(buf, pos);
+        if (view === undefined)
+          view = new globalThis.DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        out.latitude = view.getFloat32(pos, true);
         pos += 4;
         break;
       }
       case 104: {
         if (n - pos < 4) throw new globalThis.Error('omnibuf: truncated float32');
-        out.longitude = $ob.readFloat32At(buf, pos);
+        if (view === undefined)
+          view = new globalThis.DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        out.longitude = view.getFloat32(pos, true);
         pos += 4;
         break;
       }
@@ -254,8 +290,10 @@ export function decodeLocation(
           wt,
           depth,
           maxDepth,
+          activeBudget,
         );
         if (readUnknown) {
+          activeBudget.consume(1, 32 + (pos - valStart));
           if (!unknownFields) unknownFields = [];
           unknownFields.push({
             no: fieldNum,
@@ -427,6 +465,12 @@ export class OpaqueLocation {
     this._dirtyMask |= 1 << 6;
   }
 
+  /** @internal */
+  _isDirty(): boolean {
+    if (this._dirtyMask !== 0) return true;
+    return false;
+  }
+
   marshal(options?: $ob.MarshalOptions): globalThis.Uint8Array {
     let outBuf: globalThis.Uint8Array;
     if (this._dirtyMask !== 0) {
@@ -437,32 +481,32 @@ export class OpaqueLocation {
         (enc, fnum) => {
           switch (fnum) {
             case 1: {
-              const msg = { region: this._region! } as Partial<Location>;
+              const msg = { region: this._region } as Partial<Location>;
               enc.writeString(1, msg.region ?? '');
               break;
             }
             case 2: {
-              const msg = { datacenter: this._datacenter! } as Partial<Location>;
+              const msg = { datacenter: this._datacenter } as Partial<Location>;
               enc.writeString(2, msg.datacenter ?? '');
               break;
             }
             case 3: {
-              const msg = { city: this._city! } as Partial<Location>;
+              const msg = { city: this._city } as Partial<Location>;
               enc.writeString(3, msg.city ?? '');
               break;
             }
             case 4: {
-              const msg = { rack: this._rack! } as Partial<Location>;
+              const msg = { rack: this._rack } as Partial<Location>;
               enc.writeUint(4, globalThis.Number(msg.rack ?? 0) >>> 0);
               break;
             }
             case 5: {
-              const msg = { latitude: this._latitude! } as Partial<Location>;
+              const msg = { latitude: this._latitude } as Partial<Location>;
               enc.writeFloat32(5, msg.latitude ?? 0);
               break;
             }
             case 6: {
-              const msg = { longitude: this._longitude! } as Partial<Location>;
+              const msg = { longitude: this._longitude } as Partial<Location>;
               enc.writeFloat32(6, msg.longitude ?? 0);
               break;
             }
@@ -556,8 +600,15 @@ export function createNeighbor(init?: $ob.MessageInitShape<typeof NeighborSchema
   return NeighborSchema.create(init);
 }
 
-export function minBytesNeighbor(msg: Partial<Neighbor>): number {
-  let sz = 8;
+export function minBytesNeighbor(
+  msg: Partial<Neighbor>,
+  depth = 0,
+  visiting?: globalThis.Set<object>,
+): number {
+  if (depth > $ob.MaxNestingDepth || (visiting !== undefined && visiting.has(msg))) {
+    throw new globalThis.Error('omnibuf: cyclic message reference or nesting depth limit exceeded');
+  }
+  let sz = 7;
   {
     const s = msg.router;
     if (typeof s === 'string') sz += s.length;
@@ -569,11 +620,18 @@ export function encodeNeighbor(
   enc: $ob.Encoder,
   msg: Partial<Neighbor>,
   options?: $ob.MarshalOptions,
+  depth = 0,
+  visiting?: globalThis.Set<object>,
 ): void {
+  if (depth > $ob.MaxNestingDepth) {
+    throw new globalThis.Error(
+      `omnibuf: encoding nesting depth ${depth} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+    );
+  }
   enc.writeUint(1, globalThis.Number(msg.peerAsn ?? msg.peer_asn ?? 0) >>> 0);
   enc.writeString(2, msg.router ?? '');
   enc.writeUint(3, globalThis.Number(msg.latencyUs ?? msg.latency_us ?? 0) >>> 0);
-  enc.writeBool(4, globalThis.Boolean(msg.established));
+  enc.writeBool(4, !!msg.established);
   if (options?.writeUnknownFields && globalThis.Array.isArray((msg as any).$unknown)) {
     for (const uf of (msg as any).$unknown as $ob.UnknownField[]) {
       enc.writeTag(uf.no, uf.wireType);
@@ -608,15 +666,28 @@ export function decodeNeighbor(
   options?: $ob.BinaryReadOptions,
   startPos = 0,
   endPos = buf.length,
+  dv?: globalThis.DataView,
+  budget?: $ob.DecodeBudget,
 ): Neighbor {
-  const maxDepth = options?.recursionLimit ?? $ob.MaxNestingDepth;
+  const maxDepth = $ob.validateRecursionLimit(options?.recursionLimit);
+  if (depth === 0) {
+    const maxMsgBytes = $ob.validateMaxMessageBytes(options?.maxMessageBytes);
+    if (endPos - startPos > maxMsgBytes) {
+      throw new globalThis.Error(
+        `omnibuf: message size ${endPos - startPos} exceeds maxMessageBytes (${maxMsgBytes})`,
+      );
+    }
+  }
   const readUnknown = options?.readUnknownFields ?? true;
   if (depth > maxDepth) {
     throw new globalThis.Error(
       `omnibuf: nesting depth ${depth} exceeds MaxNestingDepth (${maxDepth})`,
     );
   }
+  const activeBudget = budget ?? $ob.createDecodeBudget(options);
+  activeBudget.consume(1, 64);
   const out: Neighbor = target ?? new NeighborMsg();
+  let unknownFields: $ob.UnknownField[] | null = null;
   if (target !== undefined) {
     if (!(out instanceof NeighborMsg)) {
       globalThis.Object.setPrototypeOf(out, NeighborMsg.prototype);
@@ -627,13 +698,10 @@ export function decodeNeighbor(
       globalThis.Object.assign(out, new NeighborMsg());
       if (globalThis.Object.hasOwn(out, '$unknown')) delete (out as any).$unknown;
     }
+    if (globalThis.Array.isArray((out as any).$unknown)) unknownFields = (out as any).$unknown;
   }
   const n = endPos;
   let pos = startPos;
-  let unknownFields: $ob.UnknownField[] | null =
-    target !== undefined && globalThis.Array.isArray((out as any).$unknown)
-      ? (out as any).$unknown
-      : null;
   while (pos < n) {
     let tag = 0;
     const b0 = buf[pos]!;
@@ -652,6 +720,7 @@ export function decodeNeighbor(
     }
     switch (tag) {
       case 12: {
+        activeBudget.consume(1);
         const nextPos = $ob.validateField0At(buf, pos, 12, depth, maxDepth, n);
         if (nextPos < 0) throw new globalThis.Error('omnibuf: invalid Field #0');
         pos = nextPos;
@@ -694,10 +763,12 @@ export function decodeNeighbor(
           const sLen = sb >>> 1;
           pos += 1;
           if (pos + sLen > n) throw new globalThis.Error('omnibuf: truncated string');
+          activeBudget.consumeBytes(sLen);
           out.router = $ob.decodeUTF8Len(buf, pos, sLen);
           pos += sLen;
         } else {
           const [s, nextPos] = $ob.readLenSlice(buf, pos, 0, n);
+          activeBudget.consumeBytes(s.length);
           out.router = $ob.decodeUTF8(s);
           pos = nextPos;
         }
@@ -752,8 +823,10 @@ export function decodeNeighbor(
           wt,
           depth,
           maxDepth,
+          activeBudget,
         );
         if (readUnknown) {
+          activeBudget.consume(1, 32 + (pos - valStart));
           if (!unknownFields) unknownFields = [];
           unknownFields.push({
             no: fieldNum,
@@ -897,6 +970,12 @@ export class OpaqueNeighbor {
     this._dirtyMask |= 1 << 4;
   }
 
+  /** @internal */
+  _isDirty(): boolean {
+    if (this._dirtyMask !== 0) return true;
+    return false;
+  }
+
   marshal(options?: $ob.MarshalOptions): globalThis.Uint8Array {
     let outBuf: globalThis.Uint8Array;
     if (this._dirtyMask !== 0) {
@@ -907,23 +986,23 @@ export class OpaqueNeighbor {
         (enc, fnum) => {
           switch (fnum) {
             case 1: {
-              const msg = { peerAsn: this._peerAsn! } as Partial<Neighbor>;
+              const msg = { peerAsn: this._peerAsn } as Partial<Neighbor>;
               enc.writeUint(1, globalThis.Number(msg.peerAsn ?? msg.peer_asn ?? 0) >>> 0);
               break;
             }
             case 2: {
-              const msg = { router: this._router! } as Partial<Neighbor>;
+              const msg = { router: this._router } as Partial<Neighbor>;
               enc.writeString(2, msg.router ?? '');
               break;
             }
             case 3: {
-              const msg = { latencyUs: this._latencyUs! } as Partial<Neighbor>;
+              const msg = { latencyUs: this._latencyUs } as Partial<Neighbor>;
               enc.writeUint(3, globalThis.Number(msg.latencyUs ?? msg.latency_us ?? 0) >>> 0);
               break;
             }
             case 4: {
-              const msg = { established: this._established! } as Partial<Neighbor>;
-              enc.writeBool(4, globalThis.Boolean(msg.established));
+              const msg = { established: this._established } as Partial<Neighbor>;
+              enc.writeBool(4, !!msg.established);
               break;
             }
           }
@@ -1051,11 +1130,41 @@ export function createPeerUpdate(init?: $ob.MessageInitShape<typeof PeerUpdateSc
   return PeerUpdateSchema.create(init);
 }
 
-export function minBytesPeerUpdate(msg: Partial<PeerUpdate>): number {
-  let sz = 22;
+export function minBytesPeerUpdate(
+  msg: Partial<PeerUpdate>,
+  depth = 0,
+  visiting?: globalThis.Set<object>,
+): number {
+  if (depth > $ob.MaxNestingDepth || (visiting !== undefined && visiting.has(msg))) {
+    throw new globalThis.Error('omnibuf: cyclic message reference or nesting depth limit exceeded');
+  }
+  let sz = 21;
   {
     const s = msg.routerId ?? msg.router_id;
     if (typeof s === 'string') sz += s.length;
+  }
+  {
+    const a = msg.tags;
+    if (a !== undefined && a !== null) {
+      for (let i = 0; i < a.length && sz <= 16383; i++) sz += 1 + a[i]!.length;
+    }
+  }
+  {
+    const a = msg.prefixes;
+    if (a !== undefined && a !== null) sz += a.length;
+  }
+  {
+    const m = msg.location;
+    if (m !== null && m !== undefined) sz += 2 + minBytesLocation(m, depth + 1, visiting);
+  }
+  {
+    const a = msg.neighbors;
+    if (a !== undefined && a !== null) {
+      for (let i = 0; i < a.length && sz <= 16383; i++) {
+        const el = a[i];
+        if (el !== null && el !== undefined) sz += 2 + minBytesNeighbor(el, depth + 2, visiting);
+      }
+    }
   }
   return sz;
 }
@@ -1064,49 +1173,87 @@ export function encodePeerUpdate(
   enc: $ob.Encoder,
   msg: Partial<PeerUpdate>,
   options?: $ob.MarshalOptions,
+  depth = 0,
+  visiting?: globalThis.Set<object>,
 ): void {
-  enc.writeUint(1, globalThis.Number(msg.asn ?? 0) >>> 0);
-  enc.writeString(2, msg.routerId ?? msg.router_id ?? '');
-  enc.writeBool(3, globalThis.Boolean(msg.active));
-  enc.writeUint(4, msg.uptimeSec ?? msg.uptime_sec ?? 0);
-  enc.writeInt(5, globalThis.Number(msg.rssiDbm ?? msg.rssi_dbm ?? 0) | 0);
-  enc.writeFloat64(6, msg.cpuLoad ?? msg.cpu_load ?? 0);
-  enc.writeStringArr(7, msg.tags ?? []);
-  enc.writeUint32Arr(8, msg.prefixes ?? []);
-  {
-    const subVal = msg.location;
-    if (subVal !== null && subVal !== undefined) {
-      enc.beginSubMsg(9, minBytesLocation(subVal));
-      encodeLocation(enc, subVal, options);
-      enc.endSubMsg();
-    }
+  if (depth > $ob.MaxNestingDepth) {
+    throw new globalThis.Error(
+      `omnibuf: encoding nesting depth ${depth} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+    );
   }
-  {
-    const arr = msg.neighbors ?? [];
-    let arrMin = 2 + arr.length * 2;
-    if (arr.length <= 64) {
-      for (let i = 0; i < arr.length; i++) {
-        const item = arr[i];
-        if (item !== null && item !== undefined) arrMin += minBytesNeighbor(item);
+  const __visiting = visiting ?? new globalThis.Set<object>();
+  if (__visiting.has(msg)) {
+    throw new globalThis.Error('omnibuf: cyclic message reference detected during encoding');
+  }
+  __visiting.add(msg);
+  try {
+    enc.writeUint(1, globalThis.Number(msg.asn ?? 0) >>> 0);
+    enc.writeString(2, msg.routerId ?? msg.router_id ?? '');
+    enc.writeBool(3, !!msg.active);
+    enc.writeUint(4, msg.uptimeSec ?? msg.uptime_sec ?? 0);
+    enc.writeInt(5, globalThis.Number(msg.rssiDbm ?? msg.rssi_dbm ?? 0) | 0);
+    enc.writeFloat64(6, msg.cpuLoad ?? msg.cpu_load ?? 0);
+    if (depth + 1 > $ob.MaxNestingDepth)
+      throw new globalThis.Error(
+        `omnibuf: encoding nesting depth ${depth + 1} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+      );
+    enc.writeStringArr(7, msg.tags ?? []);
+    if (depth + 1 > $ob.MaxNestingDepth)
+      throw new globalThis.Error(
+        `omnibuf: encoding nesting depth ${depth + 1} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+      );
+    enc.writeUint32Arr(8, msg.prefixes ?? []);
+    {
+      const subVal = msg.location;
+      if (subVal !== null && subVal !== undefined) {
+        enc.beginSubMsg(9, minBytesLocation(subVal, depth + 1, __visiting));
+        encodeLocation(enc, subVal, options, depth + 1, __visiting);
+        enc.endSubMsg();
       }
     }
-    enc.beginSubMsgArr(10, arrMin);
-    for (let i = 0; i < arr.length; i++) {
-      const item = arr[i];
-      const elemMin =
-        arrMin > 16383 && item !== null && item !== undefined ? minBytesNeighbor(item) : 0;
-      enc.beginSubMsgElem(elemMin);
-      if (item !== null && item !== undefined) encodeNeighbor(enc, item, options);
-      enc.endSubMsgElem();
+    {
+      if (depth + 1 > $ob.MaxNestingDepth)
+        throw new globalThis.Error(
+          `omnibuf: encoding nesting depth ${depth + 1} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+        );
+      const arr = msg.neighbors ?? [];
+      let arrMin = 6 + arr.length * 9;
+      let hasLargeElem = false;
+      if (arrMin <= 16383) {
+        arrMin = 6 + arr.length * 2;
+        for (let i = 0; i < arr.length; i++) {
+          const item = arr[i];
+          if (item !== null && item !== undefined) {
+            const em = minBytesNeighbor(item, depth + 2, __visiting);
+            if (em > 16383) hasLargeElem = true;
+            arrMin += em;
+          }
+          if (arrMin > 16383) break;
+        }
+      }
+      enc.beginSubMsgArr(10, arrMin, arr.length);
+      for (let i = 0; i < arr.length; i++) {
+        const item = arr[i];
+        const elemMin =
+          hasLargeElem && item !== null && item !== undefined
+            ? minBytesNeighbor(item, depth + 2, __visiting)
+            : 0;
+        enc.beginSubMsgElem(elemMin);
+        if (item !== null && item !== undefined)
+          encodeNeighbor(enc, item, options, depth + 2, __visiting);
+        enc.endSubMsgElem();
+      }
+      enc.endSubMsgArr();
     }
-    enc.endSubMsgArr();
-  }
-  enc.writeUint(11, msg.sequence ?? 0);
-  if (options?.writeUnknownFields && globalThis.Array.isArray((msg as any).$unknown)) {
-    for (const uf of (msg as any).$unknown as $ob.UnknownField[]) {
-      enc.writeTag(uf.no, uf.wireType);
-      enc.writeRaw(uf.data);
+    enc.writeUint(11, msg.sequence ?? 0);
+    if (options?.writeUnknownFields && globalThis.Array.isArray((msg as any).$unknown)) {
+      for (const uf of (msg as any).$unknown as $ob.UnknownField[]) {
+        enc.writeTag(uf.no, uf.wireType);
+        enc.writeRaw(uf.data);
+      }
     }
+  } finally {
+    __visiting.delete(msg);
   }
 }
 
@@ -1136,15 +1283,28 @@ export function decodePeerUpdate(
   options?: $ob.BinaryReadOptions,
   startPos = 0,
   endPos = buf.length,
+  dv?: globalThis.DataView,
+  budget?: $ob.DecodeBudget,
 ): PeerUpdate {
-  const maxDepth = options?.recursionLimit ?? $ob.MaxNestingDepth;
+  const maxDepth = $ob.validateRecursionLimit(options?.recursionLimit);
+  if (depth === 0) {
+    const maxMsgBytes = $ob.validateMaxMessageBytes(options?.maxMessageBytes);
+    if (endPos - startPos > maxMsgBytes) {
+      throw new globalThis.Error(
+        `omnibuf: message size ${endPos - startPos} exceeds maxMessageBytes (${maxMsgBytes})`,
+      );
+    }
+  }
   const readUnknown = options?.readUnknownFields ?? true;
   if (depth > maxDepth) {
     throw new globalThis.Error(
       `omnibuf: nesting depth ${depth} exceeds MaxNestingDepth (${maxDepth})`,
     );
   }
+  const activeBudget = budget ?? $ob.createDecodeBudget(options);
+  activeBudget.consume(1, 64);
   const out: PeerUpdate = target ?? new PeerUpdateMsg();
+  let unknownFields: $ob.UnknownField[] | null = null;
   if (target !== undefined) {
     if (!(out instanceof PeerUpdateMsg)) {
       globalThis.Object.setPrototypeOf(out, PeerUpdateMsg.prototype);
@@ -1157,15 +1317,13 @@ export function decodePeerUpdate(
       globalThis.Object.assign(out, new PeerUpdateMsg());
       if (globalThis.Object.hasOwn(out, '$unknown')) delete (out as any).$unknown;
     }
+    if (globalThis.Array.isArray((out as any).$unknown)) unknownFields = (out as any).$unknown;
   }
   const n = endPos;
   let pos = startPos;
+  let view = dv;
   const isMerge = options?.merge === true;
   let seenMask = 0;
-  let unknownFields: $ob.UnknownField[] | null =
-    target !== undefined && globalThis.Array.isArray((out as any).$unknown)
-      ? (out as any).$unknown
-      : null;
   while (pos < n) {
     let tag = 0;
     const b0 = buf[pos]!;
@@ -1184,6 +1342,7 @@ export function decodePeerUpdate(
     }
     switch (tag) {
       case 12: {
+        activeBudget.consume(1);
         const nextPos = $ob.validateField0At(buf, pos, 12, depth, maxDepth, n);
         if (nextPos < 0) throw new globalThis.Error('omnibuf: invalid Field #0');
         pos = nextPos;
@@ -1226,10 +1385,12 @@ export function decodePeerUpdate(
           const sLen = sb >>> 1;
           pos += 1;
           if (pos + sLen > n) throw new globalThis.Error('omnibuf: truncated string');
+          activeBudget.consumeBytes(sLen);
           out.routerId = $ob.decodeUTF8Len(buf, pos, sLen);
           pos += sLen;
         } else {
           const [s, nextPos] = $ob.readLenSlice(buf, pos, 0, n);
+          activeBudget.consumeBytes(s.length);
           out.routerId = $ob.decodeUTF8(s);
           pos = nextPos;
         }
@@ -1314,7 +1475,9 @@ export function decodePeerUpdate(
       }
       case 105: {
         if (n - pos < 8) throw new globalThis.Error('omnibuf: truncated float64');
-        out.cpuLoad = $ob.readFloat64At(buf, pos);
+        if (view === undefined)
+          view = new globalThis.DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        out.cpuLoad = view.getFloat64(pos, true);
         pos += 8;
         break;
       }
@@ -1335,10 +1498,16 @@ export function decodePeerUpdate(
           if (pos + 2 > n) throw new globalThis.Error('omnibuf: invalid string array');
           bodyLen = (lb | (buf[pos + 1]! << 8)) >>> 2;
           pos += 2;
+        } else if ((lb & 4) !== 0) {
+          if (pos + 4 > n) throw new globalThis.Error('omnibuf: invalid string array');
+          bodyLen =
+            ((lb | (buf[pos + 1]! << 8) | (buf[pos + 2]! << 16) | (buf[pos + 3]! << 24)) >>> 3) >>>
+            0;
+          pos += 4;
         } else {
           const [body, nextPos] = $ob.readLenSlice(buf, pos, 2, n);
           const prev = alreadySeen && globalThis.Array.isArray(out.tags) ? out.tags : [];
-          const [arr, ok] = $ob.appendStringArrBody(prev, body);
+          const [arr, ok] = $ob.appendStringArrBody(prev, body, activeBudget);
           if (!ok) throw new globalThis.Error('omnibuf: invalid string array');
           out.tags = arr;
           pos = nextPos;
@@ -1346,55 +1515,70 @@ export function decodePeerUpdate(
         }
         const bodyEnd = pos + bodyLen;
         if (bodyLen < 2 || bodyEnd > n) throw new globalThis.Error('omnibuf: invalid string array');
-        if (buf[pos]! === 10 && (buf[pos + 1]! & 1) !== 0) {
-          const count = buf[pos + 1]! >>> 1;
-          let p = pos + 2;
-          if (count > bodyEnd - p) throw new globalThis.Error('omnibuf: invalid string array');
-          let dst: string[];
-          let baseIdx = 0;
-          if (!alreadySeen) {
-            dst = new globalThis.Array<string>(count);
-            out.tags = dst;
-          } else {
-            dst = out.tags;
-            if (!globalThis.Array.isArray(dst)) {
+        if (buf[pos]! === 10) {
+          let count = -1;
+          let p = pos + 1;
+          const cb = buf[p]!;
+          if ((cb & 1) !== 0) {
+            count = cb >>> 1;
+            p += 1;
+          } else if ((cb & 2) !== 0) {
+            if (p + 2 > bodyEnd) throw new globalThis.Error('omnibuf: invalid string array');
+            count = (cb | (buf[p + 1]! << 8)) >>> 2;
+            p += 2;
+          }
+          if (count >= 0) {
+            if (count > bodyEnd - p) throw new globalThis.Error('omnibuf: invalid string array');
+            activeBudget.consume(count, 8);
+            let dst: string[];
+            let baseIdx = 0;
+            if (!alreadySeen) {
               dst = new globalThis.Array<string>(count);
               out.tags = dst;
             } else {
-              baseIdx = dst.length;
-              dst.length = baseIdx + count;
-            }
-          }
-          try {
-            for (let i = 0; i < count; i++) {
-              if (p >= bodyEnd) throw new globalThis.Error('omnibuf: invalid string array');
-              const sb = buf[p]!;
-              if ((sb & 1) !== 0) {
-                const sLen = sb >>> 1;
-                p += 1;
-                if (p + sLen > bodyEnd) throw new globalThis.Error('omnibuf: invalid string array');
-                dst[baseIdx + i] = $ob.decodeUTF8Len(buf, p, sLen);
-                p += sLen;
+              dst = out.tags;
+              if (!globalThis.Array.isArray(dst)) {
+                dst = new globalThis.Array<string>(count);
+                out.tags = dst;
               } else {
-                const [sLen, sn] = $ob.decodeVarintBigInt(buf, p, bodyEnd);
-                if (sn === 0 || sLen > globalThis.BigInt(bodyEnd - (p + sn)))
-                  throw new globalThis.Error('omnibuf: invalid string array');
-                p += sn;
-                const sLenNum = globalThis.Number(sLen);
-                dst[baseIdx + i] = $ob.decodeUTF8(buf, p, p + sLenNum);
-                p += sLenNum;
+                baseIdx = dst.length;
+                dst.length = baseIdx + count;
               }
             }
-            if (p !== bodyEnd) throw new globalThis.Error('omnibuf: invalid string array');
-          } catch (err) {
-            if (alreadySeen) dst.length = baseIdx;
-            throw err;
+            try {
+              for (let i = 0; i < count; i++) {
+                if (p >= bodyEnd) throw new globalThis.Error('omnibuf: invalid string array');
+                const sb = buf[p]!;
+                if ((sb & 1) !== 0) {
+                  const sLen = sb >>> 1;
+                  p += 1;
+                  if (p + sLen > bodyEnd)
+                    throw new globalThis.Error('omnibuf: invalid string array');
+                  activeBudget.consumeBytes(sLen);
+                  dst[baseIdx + i] = $ob.decodeUTF8Len(buf, p, sLen);
+                  p += sLen;
+                } else {
+                  const [sLen, sn] = $ob.decodeVarintBigInt(buf, p, bodyEnd);
+                  if (sn === 0 || sLen > globalThis.BigInt(bodyEnd - (p + sn)))
+                    throw new globalThis.Error('omnibuf: invalid string array');
+                  p += sn;
+                  const sLenNum = globalThis.Number(sLen);
+                  activeBudget.consumeBytes(sLenNum);
+                  dst[baseIdx + i] = $ob.decodeUTF8(buf, p, p + sLenNum);
+                  p += sLenNum;
+                }
+              }
+              if (p !== bodyEnd) throw new globalThis.Error('omnibuf: invalid string array');
+            } catch (err) {
+              if (alreadySeen) dst.length = baseIdx;
+              throw err;
+            }
+            pos = bodyEnd;
+            break;
           }
-          pos = bodyEnd;
-          break;
         }
         const prev = alreadySeen && globalThis.Array.isArray(out.tags) ? out.tags : [];
-        const [arr, ok] = $ob.appendStringArrBody(prev, buf.subarray(pos, bodyEnd));
+        const [arr, ok] = $ob.appendStringArrBody(prev, buf.subarray(pos, bodyEnd), activeBudget);
         if (!ok) throw new globalThis.Error('omnibuf: invalid string array');
         out.tags = arr;
         pos = bodyEnd;
@@ -1420,7 +1604,7 @@ export function decodePeerUpdate(
         } else {
           const [body, nextPos] = $ob.readLenSlice(buf, pos, 2, n);
           const prev = alreadySeen && globalThis.Array.isArray(out.prefixes) ? out.prefixes : [];
-          const [arr, ok] = $ob.appendUint32ArrBody(prev, body);
+          const [arr, ok] = $ob.appendUint32ArrBody(prev, body, activeBudget);
           if (!ok) throw new globalThis.Error('omnibuf: invalid uint32 array');
           out.prefixes = arr as any;
           pos = nextPos;
@@ -1432,6 +1616,7 @@ export function decodePeerUpdate(
           const count = buf[pos + 1]! >>> 1;
           let p = pos + 2;
           if (count > bodyEnd - p) throw new globalThis.Error('omnibuf: invalid uint32 array');
+          activeBudget.consume(count, 8);
           let dst: number[];
           let baseIdx = 0;
           if (!alreadySeen) {
@@ -1482,7 +1667,7 @@ export function decodePeerUpdate(
           break;
         }
         const prev = alreadySeen && globalThis.Array.isArray(out.prefixes) ? out.prefixes : [];
-        const [arr, ok] = $ob.appendUint32ArrBody(prev, buf.subarray(pos, bodyEnd));
+        const [arr, ok] = $ob.appendUint32ArrBody(prev, buf.subarray(pos, bodyEnd), activeBudget);
         if (!ok) throw new globalThis.Error('omnibuf: invalid uint32 array');
         out.prefixes = arr as any;
         pos = bodyEnd;
@@ -1510,6 +1695,10 @@ export function decodePeerUpdate(
             doMerge ? (existing ?? undefined) : undefined,
             depth + 1,
             doMerge ? { ...options, merge: true } : options,
+            0,
+            subBytes.length,
+            undefined,
+            activeBudget,
           );
           out.location = decodedSub;
           pos = nextPos;
@@ -1525,6 +1714,8 @@ export function decodePeerUpdate(
           doMerge ? { ...options, merge: true } : options,
           pos,
           pos + subLen,
+          view,
+          activeBudget,
         );
         out.location = decodedSub;
         pos += subLen;
@@ -1547,17 +1738,35 @@ export function decodePeerUpdate(
           if (pos + 2 > n) throw new globalThis.Error('omnibuf: corrupt submsg array');
           arrLen = (lb | (buf[pos + 1]! << 8)) >>> 2;
           pos += 2;
+        } else if ((lb & 4) !== 0) {
+          if (pos + 4 > n) throw new globalThis.Error('omnibuf: corrupt submsg array');
+          arrLen =
+            ((lb | (buf[pos + 1]! << 8) | (buf[pos + 2]! << 16) | (buf[pos + 3]! << 24)) >>> 3) >>>
+            0;
+          pos += 4;
         } else {
           const [arrPayload, nextPos] = $ob.readLenSlice(buf, pos, 2, n);
           const [elemCount, ok] = $ob.countSubMsgArrElems(arrPayload);
           if (!ok) throw new globalThis.Error('omnibuf: corrupt submsg array');
+          activeBudget.consume(elemCount, 8);
           const elems = alreadySeen && globalThis.Array.isArray(out.neighbors) ? out.neighbors : [];
           let [, , p] = $ob.parseArrayHeader(arrPayload);
           for (let i = 0; i < elemCount; i++) {
             const [el, en] = $ob.decodeVarintBigInt(arrPayload, p);
             p += en;
             const elNum = globalThis.Number(el);
-            elems.push(decodeNeighbor(arrPayload, undefined, depth + 2, options, p, p + elNum));
+            elems.push(
+              decodeNeighbor(
+                arrPayload,
+                undefined,
+                depth + 2,
+                options,
+                p,
+                p + elNum,
+                undefined,
+                activeBudget,
+              ),
+            );
             p += elNum;
           }
           out.neighbors = elems;
@@ -1566,66 +1775,112 @@ export function decodePeerUpdate(
         }
         const arrEnd = pos + arrLen;
         if (arrLen < 2 || arrEnd > n) throw new globalThis.Error('omnibuf: corrupt submsg array');
-        if (buf[pos]! === 12 && (buf[pos + 1]! & 1) !== 0) {
-          const elemCount = buf[pos + 1]! >>> 1;
-          let p = pos + 2;
-          if (elemCount > arrEnd - p) throw new globalThis.Error('omnibuf: corrupt submsg array');
-          let elems: Neighbor[];
-          let baseIdx = 0;
-          if (!alreadySeen) {
-            elems = new globalThis.Array<Neighbor>(elemCount);
-            out.neighbors = elems;
-          } else {
-            elems = out.neighbors;
-            if (!globalThis.Array.isArray(elems)) {
+        if (buf[pos]! === 12) {
+          let elemCount = -1;
+          let p = pos + 1;
+          const cb = buf[p]!;
+          if ((cb & 1) !== 0) {
+            elemCount = cb >>> 1;
+            p += 1;
+          } else if ((cb & 2) !== 0) {
+            if (p + 2 > arrEnd) throw new globalThis.Error('omnibuf: corrupt submsg array');
+            elemCount = (cb | (buf[p + 1]! << 8)) >>> 2;
+            p += 2;
+          } else if ((cb & 4) !== 0) {
+            if (p + 4 > arrEnd) throw new globalThis.Error('omnibuf: corrupt submsg array');
+            elemCount =
+              ((cb | (buf[p + 1]! << 8) | (buf[p + 2]! << 16) | (buf[p + 3]! << 24)) >>> 3) >>> 0;
+            p += 4;
+          }
+          if (elemCount >= 0) {
+            if (elemCount === 0 ? p !== arrEnd : elemCount > arrEnd - p)
+              throw new globalThis.Error('omnibuf: corrupt submsg array');
+            activeBudget.consume(elemCount, 8);
+            let elems: Neighbor[];
+            let baseIdx = 0;
+            if (!alreadySeen) {
               elems = new globalThis.Array<Neighbor>(elemCount);
               out.neighbors = elems;
             } else {
-              baseIdx = elems.length;
-              elems.length = baseIdx + elemCount;
-            }
-          }
-          try {
-            for (let i = 0; i < elemCount; i++) {
-              if (p >= arrEnd) throw new globalThis.Error('omnibuf: corrupt submsg array');
-              let elNum = 0;
-              const eb0 = buf[p]!;
-              if ((eb0 & 1) !== 0) {
-                elNum = eb0 >>> 1;
-                p += 1;
-              } else if ((eb0 & 2) !== 0) {
-                if (p + 2 > arrEnd) throw new globalThis.Error('omnibuf: corrupt submsg array');
-                elNum = (eb0 | (buf[p + 1]! << 8)) >>> 2;
-                p += 2;
+              elems = out.neighbors;
+              if (!globalThis.Array.isArray(elems)) {
+                elems = new globalThis.Array<Neighbor>(elemCount);
+                out.neighbors = elems;
               } else {
-                const [el, en] = $ob.decodeVarintBigInt(buf, p, arrEnd);
-                if (en === 0 || el > globalThis.BigInt(arrEnd - (p + en)))
-                  throw new globalThis.Error('omnibuf: corrupt submsg array');
-                p += en;
-                elNum = globalThis.Number(el);
+                baseIdx = elems.length;
+                elems.length = baseIdx + elemCount;
               }
-              if (p + elNum > arrEnd) throw new globalThis.Error('omnibuf: corrupt submsg array');
-              elems[baseIdx + i] = decodeNeighbor(buf, undefined, depth + 2, options, p, p + elNum);
-              p += elNum;
             }
-            if (p !== arrEnd) throw new globalThis.Error('omnibuf: corrupt submsg array');
-          } catch (err) {
-            if (alreadySeen) elems.length = baseIdx;
-            throw err;
+            try {
+              for (let i = 0; i < elemCount; i++) {
+                if (p >= arrEnd) throw new globalThis.Error('omnibuf: corrupt submsg array');
+                let elNum = 0;
+                const eb0 = buf[p]!;
+                if ((eb0 & 1) !== 0) {
+                  elNum = eb0 >>> 1;
+                  p += 1;
+                } else if ((eb0 & 2) !== 0) {
+                  if (p + 2 > arrEnd) throw new globalThis.Error('omnibuf: corrupt submsg array');
+                  elNum = (eb0 | (buf[p + 1]! << 8)) >>> 2;
+                  p += 2;
+                } else if ((eb0 & 4) !== 0) {
+                  if (p + 4 > arrEnd) throw new globalThis.Error('omnibuf: corrupt submsg array');
+                  elNum =
+                    ((eb0 | (buf[p + 1]! << 8) | (buf[p + 2]! << 16) | (buf[p + 3]! << 24)) >>>
+                      3) >>>
+                    0;
+                  p += 4;
+                } else {
+                  const [el, en] = $ob.decodeVarintBigInt(buf, p, arrEnd);
+                  if (en === 0 || el > globalThis.BigInt(arrEnd - (p + en)))
+                    throw new globalThis.Error('omnibuf: corrupt submsg array');
+                  p += en;
+                  elNum = globalThis.Number(el);
+                }
+                if (p + elNum > arrEnd) throw new globalThis.Error('omnibuf: corrupt submsg array');
+                elems[baseIdx + i] = decodeNeighbor(
+                  buf,
+                  undefined,
+                  depth + 2,
+                  options,
+                  p,
+                  p + elNum,
+                  undefined,
+                  activeBudget,
+                );
+                p += elNum;
+              }
+              if (p !== arrEnd) throw new globalThis.Error('omnibuf: corrupt submsg array');
+            } catch (err) {
+              if (alreadySeen) elems.length = baseIdx;
+              throw err;
+            }
+            pos = arrEnd;
+            break;
           }
-          pos = arrEnd;
-          break;
         }
         const arrPayload = buf.subarray(pos, arrEnd);
         const [elemCount, ok] = $ob.countSubMsgArrElems(arrPayload);
         if (!ok) throw new globalThis.Error('omnibuf: corrupt submsg array');
+        activeBudget.consume(elemCount, 8);
         const elems = alreadySeen && globalThis.Array.isArray(out.neighbors) ? out.neighbors : [];
         let [, , p] = $ob.parseArrayHeader(arrPayload);
         for (let i = 0; i < elemCount; i++) {
           const [el, en] = $ob.decodeVarintBigInt(arrPayload, p);
           p += en;
           const elNum = globalThis.Number(el);
-          elems.push(decodeNeighbor(arrPayload, undefined, depth + 2, options, p, p + elNum));
+          elems.push(
+            decodeNeighbor(
+              arrPayload,
+              undefined,
+              depth + 2,
+              options,
+              p,
+              p + elNum,
+              undefined,
+              activeBudget,
+            ),
+          );
           p += elNum;
         }
         out.neighbors = elems;
@@ -1683,8 +1938,10 @@ export function decodePeerUpdate(
           wt,
           depth,
           maxDepth,
+          activeBudget,
         );
         if (readUnknown) {
+          activeBudget.consume(1, 32 + (pos - valStart));
           if (!unknownFields) unknownFields = [];
           unknownFields.push({
             no: fieldNum,
@@ -1954,6 +2211,15 @@ export class OpaquePeerUpdate {
     return this._location;
   }
 
+  hasLocation(): boolean {
+    if ((this._dirtyMask & (1 << 9)) !== 0) {
+      return this._location !== undefined && this._location !== null;
+    }
+    const __src = this._sliceField(9);
+    if (!__src) return false;
+    return $ob.readSubMsg(__src, 9, this._depth)[1];
+  }
+
   getLocationOpaque(): OpaqueLocation | undefined {
     if (this._depth + 1 > $ob.MaxNestingDepth) {
       throw new globalThis.Error(
@@ -2049,87 +2315,130 @@ export class OpaquePeerUpdate {
     this._dirtyMask |= 1 << 11;
   }
 
+  /** @internal */
+  _isDirty(): boolean {
+    if (this._dirtyMask !== 0) return true;
+    if (this._opaque_location?._isDirty()) return true;
+    return false;
+  }
+
   marshal(options?: $ob.MarshalOptions): globalThis.Uint8Array {
+    let __dirtyNested: globalThis.Map<number, globalThis.Uint8Array> | null = null;
+    if (this._opaque_location?._isDirty()) {
+      if (!__dirtyNested) __dirtyNested = new globalThis.Map();
+      __dirtyNested.set(9, this._opaque_location.marshal());
+    }
     let outBuf: globalThis.Uint8Array;
-    if (this._dirtyMask !== 0) {
+    let __mask = this._dirtyMask;
+    if (__dirtyNested) {
+      for (const __fn of __dirtyNested.keys()) __mask |= 1 << __fn;
+    }
+    if (__mask !== 0) {
       outBuf = $ob.spliceFields(
         this._raw,
-        this._dirtyMask,
+        __mask,
         11,
         (enc, fnum) => {
+          const __nestedBytes = __dirtyNested?.get(fnum);
+          if (__nestedBytes !== undefined) {
+            enc.writeTag(fnum, $ob.WireSubMsg);
+            enc.writeRawVarint(__nestedBytes.length);
+            enc.writeRaw(__nestedBytes);
+            return;
+          }
           switch (fnum) {
             case 1: {
-              const msg = { asn: this._asn! } as Partial<PeerUpdate>;
+              const msg = { asn: this._asn } as Partial<PeerUpdate>;
               enc.writeUint(1, globalThis.Number(msg.asn ?? 0) >>> 0);
               break;
             }
             case 2: {
-              const msg = { routerId: this._routerId! } as Partial<PeerUpdate>;
+              const msg = { routerId: this._routerId } as Partial<PeerUpdate>;
               enc.writeString(2, msg.routerId ?? msg.router_id ?? '');
               break;
             }
             case 3: {
-              const msg = { active: this._active! } as Partial<PeerUpdate>;
-              enc.writeBool(3, globalThis.Boolean(msg.active));
+              const msg = { active: this._active } as Partial<PeerUpdate>;
+              enc.writeBool(3, !!msg.active);
               break;
             }
             case 4: {
-              const msg = { uptimeSec: this._uptimeSec! } as Partial<PeerUpdate>;
+              const msg = { uptimeSec: this._uptimeSec } as Partial<PeerUpdate>;
               enc.writeUint(4, msg.uptimeSec ?? msg.uptime_sec ?? 0);
               break;
             }
             case 5: {
-              const msg = { rssiDbm: this._rssiDbm! } as Partial<PeerUpdate>;
+              const msg = { rssiDbm: this._rssiDbm } as Partial<PeerUpdate>;
               enc.writeInt(5, globalThis.Number(msg.rssiDbm ?? msg.rssi_dbm ?? 0) | 0);
               break;
             }
             case 6: {
-              const msg = { cpuLoad: this._cpuLoad! } as Partial<PeerUpdate>;
+              const msg = { cpuLoad: this._cpuLoad } as Partial<PeerUpdate>;
               enc.writeFloat64(6, msg.cpuLoad ?? msg.cpu_load ?? 0);
               break;
             }
             case 7: {
-              const msg = { tags: this._tags! } as Partial<PeerUpdate>;
+              const msg = { tags: this._tags } as Partial<PeerUpdate>;
+              if (this._depth + 1 > $ob.MaxNestingDepth)
+                throw new globalThis.Error(
+                  `omnibuf: encoding nesting depth ${this._depth + 1} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+                );
               enc.writeStringArr(7, msg.tags ?? []);
               break;
             }
             case 8: {
-              const msg = { prefixes: this._prefixes! } as Partial<PeerUpdate>;
+              const msg = { prefixes: this._prefixes } as Partial<PeerUpdate>;
+              if (this._depth + 1 > $ob.MaxNestingDepth)
+                throw new globalThis.Error(
+                  `omnibuf: encoding nesting depth ${this._depth + 1} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+                );
               enc.writeUint32Arr(8, msg.prefixes ?? []);
               break;
             }
             case 9: {
-              const msg = { location: this._location! } as Partial<PeerUpdate>;
+              const msg = { location: this._location } as Partial<PeerUpdate>;
               {
                 const subVal = msg.location;
                 if (subVal !== null && subVal !== undefined) {
-                  enc.beginSubMsg(9, minBytesLocation(subVal));
-                  encodeLocation(enc, subVal, options);
+                  enc.beginSubMsg(9, minBytesLocation(subVal, this._depth + 1, undefined));
+                  encodeLocation(enc, subVal, options, this._depth + 1, undefined);
                   enc.endSubMsg();
                 }
               }
               break;
             }
             case 10: {
-              const msg = { neighbors: this._neighbors! } as Partial<PeerUpdate>;
+              const msg = { neighbors: this._neighbors } as Partial<PeerUpdate>;
               {
+                if (this._depth + 1 > $ob.MaxNestingDepth)
+                  throw new globalThis.Error(
+                    `omnibuf: encoding nesting depth ${this._depth + 1} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+                  );
                 const arr = msg.neighbors ?? [];
-                let arrMin = 2 + arr.length * 2;
-                if (arr.length <= 64) {
+                let arrMin = 6 + arr.length * 9;
+                let hasLargeElem = false;
+                if (arrMin <= 16383) {
+                  arrMin = 6 + arr.length * 2;
                   for (let i = 0; i < arr.length; i++) {
                     const item = arr[i];
-                    if (item !== null && item !== undefined) arrMin += minBytesNeighbor(item);
+                    if (item !== null && item !== undefined) {
+                      const em = minBytesNeighbor(item, this._depth + 2, undefined);
+                      if (em > 16383) hasLargeElem = true;
+                      arrMin += em;
+                    }
+                    if (arrMin > 16383) break;
                   }
                 }
-                enc.beginSubMsgArr(10, arrMin);
+                enc.beginSubMsgArr(10, arrMin, arr.length);
                 for (let i = 0; i < arr.length; i++) {
                   const item = arr[i];
                   const elemMin =
-                    arrMin > 16383 && item !== null && item !== undefined
-                      ? minBytesNeighbor(item)
+                    hasLargeElem && item !== null && item !== undefined
+                      ? minBytesNeighbor(item, this._depth + 2, undefined)
                       : 0;
                   enc.beginSubMsgElem(elemMin);
-                  if (item !== null && item !== undefined) encodeNeighbor(enc, item, options);
+                  if (item !== null && item !== undefined)
+                    encodeNeighbor(enc, item, options, this._depth + 2, undefined);
                   enc.endSubMsgElem();
                 }
                 enc.endSubMsgArr();
@@ -2137,7 +2446,7 @@ export class OpaquePeerUpdate {
               break;
             }
             case 11: {
-              const msg = { sequence: this._sequence! } as Partial<PeerUpdate>;
+              const msg = { sequence: this._sequence } as Partial<PeerUpdate>;
               enc.writeUint(11, msg.sequence ?? 0);
               break;
             }

@@ -12,6 +12,7 @@ import {
   countSubMsgArrElems,
 } from './readers.js';
 import {
+  DecodeBudget,
   MaxNestingDepth,
   WireArray,
   WireBoolFalse,
@@ -30,6 +31,7 @@ import {
   WireSubMsg,
   WireUint,
   compareUTF8Strings,
+  createDecodeBudget,
   decodeUTF8,
   decodeVarintAuto,
   decodeVarintBigInt,
@@ -42,6 +44,7 @@ import {
   readLenSlice,
   roundFloat32Shortest,
   skipValue,
+  validateMaxMessageBytes,
 } from './wire.js';
 
 /**
@@ -323,12 +326,18 @@ export function mergeSchemaMeta(
   return out;
 }
 
-export function decodeSchemaMeta(data: Uint8Array, depth = 0, limit = MaxNestingDepth): SchemaMeta {
+export function decodeSchemaMeta(
+  data: Uint8Array,
+  depth = 0,
+  limit = MaxNestingDepth,
+  budget?: DecodeBudget,
+): SchemaMeta {
   if (depth > limit) {
     throw new Error(
       `omnibuf: SchemaMeta nesting depth ${depth} exceeds MaxNestingDepth (${limit})`,
     );
   }
+  budget?.consume(1, 64);
   const meta: SchemaMeta = {};
   let pos = 0;
   const n = data.length;
@@ -348,6 +357,7 @@ export function decodeSchemaMeta(data: Uint8Array, depth = 0, limit = MaxNesting
           throw new Error(`omnibuf: SchemaMeta field #1 (type_name) must be WireString, got ${wt}`);
         }
         const [s, nextPos] = readLenSlice(data, pos, 0);
+        budget?.consumeBytes(s.length);
         meta.typeName = decodeUTF8(s);
         pos = nextPos;
         break;
@@ -367,6 +377,7 @@ export function decodeSchemaMeta(data: Uint8Array, depth = 0, limit = MaxNesting
         if (!ok || keyWT !== WireUint || valWT !== WireString) {
           throw new Error('omnibuf: invalid SchemaMeta fields map header');
         }
+        budget?.consume(c, 16);
         if (!meta.fields) meta.fields = {};
         let p = startP;
         for (let i = 0; i < c; i++) {
@@ -376,6 +387,7 @@ export function decodeSchemaMeta(data: Uint8Array, depth = 0, limit = MaxNesting
           }
           p += kn;
           const [nameBytes, nextP] = readLenSlice(body, p, 0);
+          budget?.consumeBytes(nameBytes.length);
           meta.fields[Number(k64)] = decodeUTF8(nameBytes);
           p = nextP;
         }
@@ -401,6 +413,7 @@ export function decodeSchemaMeta(data: Uint8Array, depth = 0, limit = MaxNesting
         if (!ok || keyWT !== WireUint || valWT !== WireSubMsg) {
           throw new Error('omnibuf: invalid SchemaMeta children map header');
         }
+        budget?.consume(c, 16);
         const mapChildren: Record<number, SchemaMeta> = {};
         let p = startP;
         for (let i = 0; i < c; i++) {
@@ -410,7 +423,7 @@ export function decodeSchemaMeta(data: Uint8Array, depth = 0, limit = MaxNesting
           }
           p += kn;
           const [childBytes, nextP] = readLenSlice(body, p, 0);
-          const childMeta = decodeSchemaMeta(childBytes, depth + 2, limit);
+          const childMeta = decodeSchemaMeta(childBytes, depth + 2, limit, budget);
           // Duplicate key inside a single WireMap replaces prior entry (Spec 6.6).
           mapChildren[Number(k64)] = childMeta;
           p = nextP;
@@ -432,7 +445,7 @@ export function decodeSchemaMeta(data: Uint8Array, depth = 0, limit = MaxNesting
         if (fnum === 0) {
           throw new Error(`omnibuf: invalid field #0 inside SchemaMeta`);
         }
-        pos = validateValue(data, pos, wt, depth, limit);
+        pos = validateValue(data, pos, wt, depth, limit, budget);
         break;
       }
     }
@@ -474,6 +487,18 @@ export interface DecodeBlindOptions {
    * Optional pre-decoded `SchemaMeta` inherited by the packet before any local Field #0 overrides.
    */
   inheritedSchema?: SchemaMeta | null;
+  /**
+   * Maximum input packet size in bytes (defaults to `DefaultMaxMessageBytes` = 64 MiB).
+   */
+  maxMessageBytes?: number;
+  /**
+   * Maximum cumulative decoded elements across all containers and messages (defaults to `DefaultMaxElements` = 16,777,216).
+   */
+  maxElements?: number;
+  /**
+   * Maximum cumulative estimated allocation bytes (defaults to `DefaultMaxAllocBytes` = 64 MiB).
+   */
+  maxAllocBytes?: number;
 }
 
 interface BlindSchema {
@@ -646,7 +671,21 @@ export function decodeBlind(
   options?: DecodeBlindOptions,
 ): Record<string, unknown> {
   const opts = options ?? {};
-  return decodeBlindWithSchema(packet, wrapBlindSchema(opts.inheritedSchema, null), 0, opts);
+  const maxMsgBytes = validateMaxMessageBytes(opts.maxMessageBytes);
+  if (packet.length > maxMsgBytes) {
+    throw new Error(
+      `omnibuf: message size ${packet.length} exceeds maxMessageBytes (${maxMsgBytes})`,
+    );
+  }
+  const budget = createDecodeBudget(opts);
+  return decodeBlindWithSchema(
+    packet,
+    wrapBlindSchema(opts.inheritedSchema, null),
+    0,
+    opts,
+    undefined,
+    budget,
+  );
 }
 
 function decodeBlindWithSchema(
@@ -655,10 +694,13 @@ function decodeBlindWithSchema(
   depth: number,
   options: DecodeBlindOptions,
   target?: Record<string, unknown>,
+  budget?: DecodeBudget,
 ): Record<string, unknown> {
   if (depth > MaxNestingDepth) {
     throw new Error(`omnibuf: nesting depth ${depth} exceeds MaxNestingDepth (${MaxNestingDepth})`);
   }
+  const activeBudget = budget ?? createDecodeBudget(options);
+  activeBudget.consume(1, 64);
   const n = data.length;
   if (n === 0) {
     return target ?? {};
@@ -684,7 +726,7 @@ function decodeBlindWithSchema(
       }
       const [f0Body, nextPos] = readLenSlice(data, scanPos, 0);
       scanPos = nextPos;
-      const parsedMeta = decodeSchemaMeta(f0Body, depth + 1);
+      const parsedMeta = decodeSchemaMeta(f0Body, depth + 1, MaxNestingDepth, activeBudget);
       localSchema = localSchema ? mergeSchemaMetaInPlace(localSchema, parsedMeta) : parsedMeta;
       continue;
     }
@@ -709,6 +751,7 @@ function decodeBlindWithSchema(
       continue;
     }
 
+    activeBudget.consume(1, 16);
     const name = blindFieldName(activeSchema, fieldNum) || `field_${fieldNum}`;
     const previousField = fieldNames.get(name);
     if (previousField !== undefined && previousField !== fieldNum) {
@@ -751,12 +794,14 @@ function decodeBlindWithSchema(
         break;
       case WireString: {
         const [s, nextPos] = readLenSlice(data, pos, 0);
+        activeBudget.consumeBytes(s.length);
         out[name] = decodeUTF8(s);
         pos = nextPos;
         break;
       }
       case WireBytes: {
         const [b, nextPos] = readLenSlice(data, pos, 0);
+        activeBudget.consumeBytes(b.length);
         out[name] = options.bytesAsBase64 ? uint8ArrayToBase64(b) : b.slice();
         pos = nextPos;
         break;
@@ -780,7 +825,7 @@ function decodeBlindWithSchema(
         }
         const childSchema = blindChildSchema(activeSchema, fieldNum);
         const prev = Array.isArray(out[name]) ? (out[name] as unknown[]) : [];
-        out[name] = decodeArrayBodyBlind(prev, body, childSchema, depth + 1, options);
+        out[name] = decodeArrayBodyBlind(prev, body, childSchema, depth + 1, options, activeBudget);
         pos = nextPos;
         break;
       }
@@ -798,7 +843,7 @@ function decodeBlindWithSchema(
           prev && typeof prev === 'object' && !Array.isArray(prev) && !(prev instanceof Uint8Array)
             ? (prev as Record<string, unknown>)
             : {};
-        out[name] = decodeMapBodyBlind(m, body, childSchema, depth + 1, options);
+        out[name] = decodeMapBodyBlind(m, body, childSchema, depth + 1, options, activeBudget);
         pos = nextPos;
         break;
       }
@@ -889,6 +934,7 @@ function decodeBlindWithSchema(
         validateSubMsgChunkBoundaries(c);
         totalLen += c.length;
       }
+      activeBudget.consumeBytes(totalLen);
       combined = new Uint8Array(totalLen);
       let off = 0;
       for (const c of chunks) {
@@ -896,7 +942,11 @@ function decodeBlindWithSchema(
         off += c.length;
       }
     }
-    setOwn(out, name, decodeBlindWithSchema(combined, childSchema, depth + 1, options));
+    setOwn(
+      out,
+      name,
+      decodeBlindWithSchema(combined, childSchema, depth + 1, options, undefined, activeBudget),
+    );
   }
 
   return out;
@@ -922,6 +972,7 @@ function decodeArrayBodyBlind(
   childSchema: BlindSchema | null,
   depth: number,
   options: DecodeBlindOptions,
+  budget: DecodeBudget,
 ): unknown[] {
   if (depth > MaxNestingDepth) {
     throw new Error(`omnibuf: nesting depth ${depth} exceeds MaxNestingDepth (${MaxNestingDepth})`);
@@ -934,29 +985,31 @@ function decodeArrayBodyBlind(
 
   switch (elemType) {
     case WireBoolFalse: {
-      const [arr, valid] = appendBoolArrBody(prev as boolean[], body);
+      const [arr, valid] = appendBoolArrBody(prev as boolean[], body, budget);
       if (!valid) throw new Error('omnibuf: invalid WireArray(bool)');
       return arr;
     }
     case WireUint: {
-      const [arr, valid] = appendUintArrAutoBody(prev as (number | bigint)[], body);
+      const [arr, valid] = appendUintArrAutoBody(prev as (number | bigint)[], body, budget);
       if (!valid) throw new Error('omnibuf: invalid WireArray(uint)');
       return arr;
     }
     case WireSint: {
-      const [arr, valid] = appendSintArrAutoBody(prev as (number | bigint)[], body);
+      const [arr, valid] = appendSintArrAutoBody(prev as (number | bigint)[], body, budget);
       if (!valid) throw new Error('omnibuf: invalid WireArray(sint)');
       return arr;
     }
     case WireString: {
-      const [arr, valid] = appendStringArrBody(prev as string[], body);
+      const [arr, valid] = appendStringArrBody(prev as string[], body, budget);
       if (!valid) throw new Error('omnibuf: invalid WireArray(string)');
       return arr;
     }
     case WireBytes: {
+      budget.consume(count, 8);
       let p = startP;
       for (let i = 0; i < count; i++) {
         const [b, nextP] = readLenSlice(body, p, 0);
+        budget.consumeBytes(b.length);
         prev.push(options.bytesAsBase64 ? uint8ArrayToBase64(b) : b.slice());
         p = nextP;
       }
@@ -967,6 +1020,7 @@ function decodeArrayBodyBlind(
       if (body.length - startP !== count * 4) {
         throw new Error('omnibuf: invalid WireArray(fixed32) length');
       }
+      budget.consume(count, 8);
       for (let i = 0; i < count; i++) {
         const off = startP + i * 4;
         const u32 =
@@ -980,6 +1034,7 @@ function decodeArrayBodyBlind(
       if (body.length - startP !== count * 4) {
         throw new Error('omnibuf: invalid WireArray(sfixed32) length');
       }
+      budget.consume(count, 8);
       for (let i = 0; i < count; i++) {
         const off = startP + i * 4;
         const i32 =
@@ -992,6 +1047,7 @@ function decodeArrayBodyBlind(
       if (body.length - startP !== count * 4) {
         throw new Error('omnibuf: invalid WireArray(float32) length');
       }
+      budget.consume(count, 8);
       for (let i = 0; i < count; i++) {
         const off = startP + i * 4;
         const bits =
@@ -1006,6 +1062,7 @@ function decodeArrayBodyBlind(
       if (body.length - startP !== count * 8) {
         throw new Error('omnibuf: invalid WireArray(fixed64) length');
       }
+      budget.consume(count, 8);
       for (let i = 0; i < count; i++) {
         const off = startP + i * 8;
         let u64 = 0n;
@@ -1020,6 +1077,7 @@ function decodeArrayBodyBlind(
       if (body.length - startP !== count * 8) {
         throw new Error('omnibuf: invalid WireArray(sfixed64) length');
       }
+      budget.consume(count, 8);
       for (let i = 0; i < count; i++) {
         const off = startP + i * 8;
         let u64 = 0n;
@@ -1035,6 +1093,7 @@ function decodeArrayBodyBlind(
       if (body.length - startP !== count * 8) {
         throw new Error('omnibuf: invalid WireArray(float64) length');
       }
+      budget.consume(count, 8);
       for (let i = 0; i < count; i++) {
         const off = startP + i * 8;
         let u64 = 0n;
@@ -1048,6 +1107,7 @@ function decodeArrayBodyBlind(
     case WireSubMsg: {
       const [elemCount, valid] = countSubMsgArrElems(body);
       if (!valid) throw new Error('omnibuf: corrupt WireArray(submsg) framing');
+      budget.consume(elemCount, 8);
       let p = startP;
       for (let i = 0; i < elemCount; i++) {
         const [el, en] = decodeVarintBigInt(body, p);
@@ -1058,6 +1118,8 @@ function decodeArrayBodyBlind(
           childSchema,
           depth + 1,
           options,
+          undefined,
+          budget,
         );
         prev.push(elemMap);
         p += elNum;
@@ -1065,20 +1127,22 @@ function decodeArrayBodyBlind(
       return prev;
     }
     case WireArray: {
+      budget.consume(count, 8);
       let p = startP;
       for (let i = 0; i < count; i++) {
         const [nestedBody, nextP] = readLenSlice(body, p, 2);
-        prev.push(decodeArrayBodyBlind([], nestedBody, childSchema, depth + 1, options));
+        prev.push(decodeArrayBodyBlind([], nestedBody, childSchema, depth + 1, options, budget));
         p = nextP;
       }
       if (p !== body.length) throw new Error('omnibuf: WireArray(array) trailing bytes');
       return prev;
     }
     case WireMap: {
+      budget.consume(count, 8);
       let p = startP;
       for (let i = 0; i < count; i++) {
         const [nestedBody, nextP] = readLenSlice(body, p, 3);
-        prev.push(decodeMapBodyBlind({}, nestedBody, childSchema, depth + 1, options));
+        prev.push(decodeMapBodyBlind({}, nestedBody, childSchema, depth + 1, options, budget));
         p = nextP;
       }
       if (p !== body.length) throw new Error('omnibuf: WireArray(map) trailing bytes');
@@ -1106,6 +1170,7 @@ function decodeMapBodyBlind(
   childSchema: BlindSchema | null,
   depth: number,
   options: DecodeBlindOptions,
+  budget: DecodeBudget,
 ): Record<string, unknown> {
   if (depth > MaxNestingDepth) {
     throw new Error(`omnibuf: nesting depth ${depth} exceeds MaxNestingDepth (${MaxNestingDepth})`);
@@ -1119,9 +1184,10 @@ function decodeMapBodyBlind(
   }
   let p = 2 + cn;
   const c = Number(count);
+  budget.consume(c, 16);
   for (let i = 0; i < c; i++) {
-    const [k, nextP] = decodeMapKeyBlind(body, p, keyWT);
-    const [v, nextP2] = decodeMapValBlind(body, nextP, valWT, childSchema, depth, options);
+    const [k, nextP] = decodeMapKeyBlind(body, p, keyWT, budget);
+    const [v, nextP2] = decodeMapValBlind(body, nextP, valWT, childSchema, depth, options, budget);
     p = nextP2;
     setOwn(m, k, v);
   }
@@ -1135,10 +1201,12 @@ function decodeMapKeyBlind(
   body: Uint8Array,
   p: number,
   keyWT: number,
+  budget: DecodeBudget,
 ): [key: string, nextPos: number] {
   switch (keyWT) {
     case WireString: {
       const [kBytes, nextP] = readLenSlice(body, p, 0);
+      budget.consumeBytes(kBytes.length);
       return [decodeUTF8(kBytes), nextP];
     }
     case WireUint: {
@@ -1213,6 +1281,7 @@ function decodeMapValBlind(
   childSchema: BlindSchema | null,
   depth: number,
   options: DecodeBlindOptions,
+  budget: DecodeBudget,
 ): [val: unknown, nextPos: number] {
   switch (valWT) {
     case WireUint: {
@@ -1231,15 +1300,24 @@ function decodeMapValBlind(
     }
     case WireString: {
       const [vBytes, nextP] = readLenSlice(body, p, 0);
+      budget.consumeBytes(vBytes.length);
       return [decodeUTF8(vBytes), nextP];
     }
     case WireBytes: {
       const [vBytes, nextP] = readLenSlice(body, p, 0);
+      budget.consumeBytes(vBytes.length);
       return [options.bytesAsBase64 ? uint8ArrayToBase64(vBytes) : vBytes.slice(), nextP];
     }
     case WireSubMsg: {
       const [vBytes, nextP] = readLenSlice(body, p, 0);
-      const subMap = decodeBlindWithSchema(vBytes, childSchema, depth + 1, options);
+      const subMap = decodeBlindWithSchema(
+        vBytes,
+        childSchema,
+        depth + 1,
+        options,
+        undefined,
+        budget,
+      );
       return [subMap, nextP];
     }
     case WireFixed32: {
@@ -1309,12 +1387,12 @@ function decodeMapValBlind(
     }
     case WireArray: {
       const [arrBody, nextP] = readLenSlice(body, p, 2);
-      const arr = decodeArrayBodyBlind([], arrBody, childSchema, depth + 1, options);
+      const arr = decodeArrayBodyBlind([], arrBody, childSchema, depth + 1, options, budget);
       return [arr, nextP];
     }
     case WireMap: {
       const [mapBody, nextP] = readLenSlice(body, p, 3);
-      const mapObj = decodeMapBodyBlind({}, mapBody, childSchema, depth + 1, options);
+      const mapObj = decodeMapBodyBlind({}, mapBody, childSchema, depth + 1, options, budget);
       return [mapObj, nextP];
     }
     case WireExtended: {

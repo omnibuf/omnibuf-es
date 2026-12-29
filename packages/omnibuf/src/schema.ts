@@ -24,6 +24,7 @@ import {
 } from './readers.js';
 import { validateMapTypes, validateValue } from './validation.js';
 import {
+  DecodeBudget,
   MaxNestingDepth,
   WireArray,
   WireBoolFalse,
@@ -41,6 +42,7 @@ import {
   WireSubMsg,
   WireUint,
   compareUTF8Strings,
+  createDecodeBudget,
   decodeUTF8,
   decodeVarint,
   decodeVarintAuto,
@@ -57,6 +59,8 @@ import {
   readLenSlice,
   toBigInt64Input,
   validateField0At,
+  validateMaxMessageBytes,
+  validateRecursionLimit,
 } from './wire.js';
 
 /**
@@ -117,6 +121,18 @@ export interface BinaryReadOptions {
    * instead of copying with `.slice()`.
    */
   zeroCopy?: boolean;
+  /**
+   * Maximum input packet size in bytes (defaults to `DefaultMaxMessageBytes` = 64 MiB).
+   */
+  maxMessageBytes?: number;
+  /**
+   * Maximum cumulative decoded elements across all containers and messages (defaults to `DefaultMaxElements` = 16,777,216).
+   */
+  maxElements?: number;
+  /**
+   * Maximum cumulative estimated allocation bytes (defaults to `DefaultMaxAllocBytes` = 64 MiB).
+   */
+  maxAllocBytes?: number;
 }
 
 /**
@@ -520,8 +536,23 @@ function scalarWireType(t: ScalarFieldType | 'submsg'): number {
  */
 export interface GeneratedCodecHooks<T extends object = Record<string, unknown>> {
   create?(): T;
-  encode?(enc: Encoder, msg: Partial<T>, options?: MarshalOptions): void;
-  decode?(data: Uint8Array, target?: T, depth?: number, options?: BinaryReadOptions): T;
+  encode?(
+    enc: Encoder,
+    msg: Partial<T>,
+    options?: MarshalOptions,
+    depth?: number,
+    visiting?: Set<object>,
+  ): void;
+  decode?(
+    data: Uint8Array,
+    target?: T,
+    depth?: number,
+    options?: BinaryReadOptions,
+    startPos?: number,
+    endPos?: number,
+    dv?: DataView,
+    budget?: DecodeBudget,
+  ): T;
 }
 
 const sharedEncoder = new Encoder(8192);
@@ -1193,43 +1224,65 @@ export class MessageSchema<
   /**
    * Deep-clones `msg`, including nested messages, arrays, maps, `oneof` groups, `Uint8Array` buffers, and `$unknown` fields.
    */
-  clone(msg: T): T {
-    const out = this.create() as Record<string, unknown>;
-    const src = msg as Record<string, unknown>;
-    for (const f of this.fields) {
-      const val = getFieldFromMsg(src, f);
-      if (f.oneof) {
-        if (val !== undefined) {
-          out[f.oneof] = {
-            case: f.localName,
-            value: cloneFieldValue(f, val),
-          };
-        }
-      } else if (f.explicitPresence) {
-        if (f.hasCustomDefault) {
+  clone(msg: T, depth = 0, visiting?: Set<object>): T {
+    if (depth > MaxNestingDepth) {
+      throw new Error(
+        `omnibuf: clone nesting depth ${depth} exceeds MaxNestingDepth (${MaxNestingDepth})`,
+      );
+    }
+    const activeVisiting = visiting ?? new Set<object>();
+    if (msg && typeof msg === 'object') {
+      if (activeVisiting.has(msg)) {
+        throw new Error('omnibuf: cyclic message reference detected during clone');
+      }
+      activeVisiting.add(msg);
+    }
+    try {
+      const out = this.create() as Record<string, unknown>;
+      const src = msg as Record<string, unknown>;
+      for (const f of this.fields) {
+        const val = getFieldFromMsg(src, f);
+        if (f.oneof) {
           if (val !== undefined) {
-            setFieldOnObj(out, f, cloneFieldValue(f, val));
+            out[f.oneof] = {
+              case: f.localName,
+              value: cloneFieldValue(f, val, depth, activeVisiting),
+            };
+          }
+        } else if (f.explicitPresence) {
+          if (f.hasCustomDefault) {
+            if (val !== undefined) {
+              setFieldOnObj(out, f, cloneFieldValue(f, val, depth, activeVisiting));
+            }
+          } else {
+            setFieldOnObj(
+              out,
+              f,
+              val === undefined ? undefined : cloneFieldValue(f, val, depth, activeVisiting),
+            );
           }
         } else {
-          setFieldOnObj(out, f, val === undefined ? undefined : cloneFieldValue(f, val));
+          setFieldOnObj(out, f, cloneFieldValue(f, val, depth, activeVisiting));
         }
-      } else {
-        setFieldOnObj(out, f, cloneFieldValue(f, val));
+      }
+      if (Array.isArray(src.$unknown) && src.$unknown.length > 0) {
+        Object.defineProperty(out, '$unknown', {
+          value: (src.$unknown as UnknownField[]).map((u: UnknownField) => ({
+            no: u.no,
+            wireType: u.wireType,
+            data: u.data.slice(),
+          })),
+          enumerable: false,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return out as T;
+    } finally {
+      if (msg && typeof msg === 'object') {
+        activeVisiting.delete(msg);
       }
     }
-    if (Array.isArray(src.$unknown) && src.$unknown.length > 0) {
-      Object.defineProperty(out, '$unknown', {
-        value: (src.$unknown as UnknownField[]).map((u: UnknownField) => ({
-          no: u.no,
-          wireType: u.wireType,
-          data: u.data.slice(),
-        })),
-        enumerable: false,
-        writable: true,
-        configurable: true,
-      });
-    }
-    return out as T;
   }
 
   /**
@@ -1239,40 +1292,64 @@ export class MessageSchema<
     a: T | null | undefined,
     b: T | null | undefined,
     options?: { unknown?: boolean },
+    depth = 0,
+    visitingA?: Set<object>,
+    visitingB?: Set<object>,
   ): boolean {
     if (a === b) return true;
     if (!a || !b) return false;
-    const ma = a as Record<string, unknown>;
-    const mb = b as Record<string, unknown>;
-    if (ma.$typeName !== undefined && mb.$typeName !== undefined && ma.$typeName !== mb.$typeName) {
-      return false;
+    if (depth > MaxNestingDepth) {
+      throw new Error(
+        `omnibuf: equals nesting depth ${depth} exceeds MaxNestingDepth (${MaxNestingDepth})`,
+      );
     }
-    for (const f of this.fields) {
-      const va = getFieldFromMsg(ma, f);
-      const vb = getFieldFromMsg(mb, f);
-      if (f.oneof || f.explicitPresence) {
-        const aPresent = va !== undefined && va !== null;
-        const bPresent = vb !== undefined && vb !== null;
-        if (aPresent !== bPresent) return false;
-        if (!aPresent) continue;
-      }
-      if (!fieldValuesEqual(f, va, vb, options)) {
+    const activeA = visitingA ?? new Set<object>();
+    const activeB = visitingB ?? new Set<object>();
+    if (activeA.has(a) || activeB.has(b)) {
+      throw new Error('omnibuf: cyclic message reference detected during equals');
+    }
+    activeA.add(a);
+    activeB.add(b);
+    try {
+      const ma = a as Record<string, unknown>;
+      const mb = b as Record<string, unknown>;
+      if (
+        ma.$typeName !== undefined &&
+        mb.$typeName !== undefined &&
+        ma.$typeName !== mb.$typeName
+      ) {
         return false;
       }
-    }
-    if (options?.unknown) {
-      const ua: UnknownField[] = (ma.$unknown as UnknownField[] | undefined) ?? [];
-      const ub: UnknownField[] = (mb.$unknown as UnknownField[] | undefined) ?? [];
-      if (ua.length !== ub.length) return false;
-      for (let i = 0; i < ua.length; i++) {
-        const xa = ua[i]!;
-        const xb = ub[i]!;
-        if (xa.no !== xb.no || xa.wireType !== xb.wireType || !bytesEqual(xa.data, xb.data)) {
+      for (const f of this.fields) {
+        const va = getFieldFromMsg(ma, f);
+        const vb = getFieldFromMsg(mb, f);
+        if (f.oneof || f.explicitPresence) {
+          const aPresent = va !== undefined && va !== null;
+          const bPresent = vb !== undefined && vb !== null;
+          if (aPresent !== bPresent) return false;
+          if (!aPresent) continue;
+        }
+        if (!fieldValuesEqual(f, va, vb, options, depth, activeA, activeB)) {
           return false;
         }
       }
+      if (options?.unknown) {
+        const ua: UnknownField[] = (ma.$unknown as UnknownField[] | undefined) ?? [];
+        const ub: UnknownField[] = (mb.$unknown as UnknownField[] | undefined) ?? [];
+        if (ua.length !== ub.length) return false;
+        for (let i = 0; i < ua.length; i++) {
+          const xa = ua[i]!;
+          const xb = ub[i]!;
+          if (xa.no !== xb.no || xa.wireType !== xb.wireType || !bytesEqual(xa.data, xb.data)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    } finally {
+      activeA.delete(a);
+      activeB.delete(b);
     }
-    return true;
   }
 
   /**
@@ -1331,6 +1408,7 @@ export class MessageSchema<
     msg?: Record<string, unknown>,
     ancestors?: Set<MessageSchema<object>>,
     baseContainerDepth = 1,
+    visitingMsgs?: Set<object>,
   ): SchemaMeta {
     if (depth === 0 && baseContainerDepth === 1 && !msg && this.cachedMeta) {
       return this.cachedMeta;
@@ -1344,113 +1422,143 @@ export class MessageSchema<
     ) {
       return this.cachedMeta;
     }
-    const fieldsMap: Record<number, string> = {};
-    const childrenMap: Record<number, SchemaMeta> = {};
-    const pathAncestors = ancestors ?? new Set<MessageSchema<object>>();
-    const nextAncestors = new Set(pathAncestors);
-    nextAncestors.add(this as MessageSchema<object>);
+    const activeMsgs = visitingMsgs ?? new Set<object>();
+    if (msg && typeof msg === 'object') {
+      if (activeMsgs.has(msg)) {
+        throw new Error('omnibuf: cyclic message reference detected during schema encoding');
+      }
+      activeMsgs.add(msg);
+    }
+    try {
+      const fieldsMap: Record<number, string> = {};
+      const childrenMap: Record<number, SchemaMeta> = {};
+      const pathAncestors = ancestors ?? new Set<MessageSchema<object>>();
+      const nextAncestors = new Set(pathAncestors);
+      nextAncestors.add(this as MessageSchema<object>);
 
-    const schemaDepth = baseContainerDepth + depth * 2;
-    for (const f of this.fields) {
-      fieldsMap[f.fieldNum] = f.name;
-      if (f.resolveSubSchema && schemaDepth + 3 <= MaxNestingDepth) {
-        const sub = f.resolveSubSchema();
-        if (!sub) continue;
+      const schemaDepth = baseContainerDepth + depth * 2;
+      for (const f of this.fields) {
+        fieldsMap[f.fieldNum] = f.name;
+        if (f.resolveSubSchema && schemaDepth + 3 <= MaxNestingDepth) {
+          const sub = f.resolveSubSchema();
+          if (!sub) continue;
 
-        if (msg && typeof msg === 'object') {
-          const rawVal = getFieldFromMsg(msg, f);
-          if (f.effectiveType === 'submsg') {
-            if (rawVal && typeof rawVal === 'object') {
-              childrenMap[f.fieldNum] = sub.getSchemaMeta(
-                depth + 1,
-                rawVal as Record<string, unknown>,
-                nextAncestors,
-                baseContainerDepth,
-              );
-            } else if (!pathAncestors.has(sub)) {
-              childrenMap[f.fieldNum] = sub.getSchemaMeta(
-                depth + 1,
-                undefined,
-                nextAncestors,
-                baseContainerDepth,
-              );
-            }
-          } else if (f.effectiveType === 'submsg[]') {
-            if (Array.isArray(rawVal) && rawVal.length > 0) {
-              let merged: SchemaMeta | null = null;
-              for (let i = 0; i < rawVal.length; i++) {
-                const elem = rawVal[i];
-                if (elem && typeof elem === 'object') {
-                  merged = mergeSchemaMeta(
-                    merged,
-                    sub.getSchemaMeta(depth + 1, elem, nextAncestors, baseContainerDepth),
-                  );
+          if (msg && typeof msg === 'object') {
+            const rawVal = getFieldFromMsg(msg, f);
+            if (f.effectiveType === 'submsg') {
+              if (rawVal && typeof rawVal === 'object') {
+                childrenMap[f.fieldNum] = sub.getSchemaMeta(
+                  depth + 1,
+                  rawVal as Record<string, unknown>,
+                  nextAncestors,
+                  baseContainerDepth,
+                  activeMsgs,
+                );
+              } else if (!pathAncestors.has(sub)) {
+                childrenMap[f.fieldNum] = sub.getSchemaMeta(
+                  depth + 1,
+                  undefined,
+                  nextAncestors,
+                  baseContainerDepth,
+                  activeMsgs,
+                );
+              }
+            } else if (f.effectiveType === 'submsg[]') {
+              if (Array.isArray(rawVal) && rawVal.length > 0) {
+                let merged: SchemaMeta | null = null;
+                for (let i = 0; i < rawVal.length; i++) {
+                  const elem = rawVal[i];
+                  if (elem && typeof elem === 'object') {
+                    merged = mergeSchemaMeta(
+                      merged,
+                      sub.getSchemaMeta(
+                        depth + 1,
+                        elem,
+                        nextAncestors,
+                        baseContainerDepth,
+                        activeMsgs,
+                      ),
+                    );
+                  }
                 }
-              }
-              if (merged) {
-                childrenMap[f.fieldNum] = merged;
-              }
-            } else if (!pathAncestors.has(sub)) {
-              childrenMap[f.fieldNum] = sub.getSchemaMeta(
-                depth + 1,
-                undefined,
-                nextAncestors,
-                baseContainerDepth,
-              );
-            }
-          } else if (f.effectiveType === 'map' && f.mapValType === 'submsg') {
-            const vals =
-              rawVal instanceof Map
-                ? Array.from(rawVal.values())
-                : rawVal && typeof rawVal === 'object'
-                  ? Object.values(rawVal)
-                  : [];
-            if (vals.length > 0) {
-              let merged: SchemaMeta | null = null;
-              for (let i = 0; i < vals.length; i++) {
-                const v = vals[i];
-                if (v && typeof v === 'object') {
-                  merged = mergeSchemaMeta(
-                    merged,
-                    sub.getSchemaMeta(depth + 1, v, nextAncestors, baseContainerDepth),
-                  );
+                if (merged) {
+                  childrenMap[f.fieldNum] = merged;
                 }
+              } else if (!pathAncestors.has(sub)) {
+                childrenMap[f.fieldNum] = sub.getSchemaMeta(
+                  depth + 1,
+                  undefined,
+                  nextAncestors,
+                  baseContainerDepth,
+                  activeMsgs,
+                );
               }
-              if (merged) {
-                childrenMap[f.fieldNum] = merged;
+            } else if (f.effectiveType === 'map' && f.mapValType === 'submsg') {
+              const vals =
+                rawVal instanceof Map
+                  ? Array.from(rawVal.values())
+                  : rawVal && typeof rawVal === 'object'
+                    ? Object.values(rawVal)
+                    : [];
+              if (vals.length > 0) {
+                let merged: SchemaMeta | null = null;
+                for (let i = 0; i < vals.length; i++) {
+                  const v = vals[i];
+                  if (v && typeof v === 'object') {
+                    merged = mergeSchemaMeta(
+                      merged,
+                      sub.getSchemaMeta(
+                        depth + 1,
+                        v,
+                        nextAncestors,
+                        baseContainerDepth,
+                        activeMsgs,
+                      ),
+                    );
+                  }
+                }
+                if (merged) {
+                  childrenMap[f.fieldNum] = merged;
+                }
+              } else if (!pathAncestors.has(sub)) {
+                childrenMap[f.fieldNum] = sub.getSchemaMeta(
+                  depth + 1,
+                  undefined,
+                  nextAncestors,
+                  baseContainerDepth,
+                  activeMsgs,
+                );
               }
-            } else if (!pathAncestors.has(sub)) {
-              childrenMap[f.fieldNum] = sub.getSchemaMeta(
-                depth + 1,
-                undefined,
-                nextAncestors,
-                baseContainerDepth,
-              );
             }
+          } else if (!pathAncestors.has(sub)) {
+            childrenMap[f.fieldNum] = sub.getSchemaMeta(
+              depth + 1,
+              undefined,
+              nextAncestors,
+              baseContainerDepth,
+              activeMsgs,
+            );
+          } else {
+            childrenMap[f.fieldNum] = sub.getShallowSchemaMeta();
           }
-        } else if (!pathAncestors.has(sub)) {
-          childrenMap[f.fieldNum] = sub.getSchemaMeta(
-            depth + 1,
-            undefined,
-            nextAncestors,
-            baseContainerDepth,
-          );
-        } else {
-          childrenMap[f.fieldNum] = sub.getShallowSchemaMeta();
         }
       }
+      const meta: SchemaMeta = {
+        typeName: this.shortName,
+        fields: fieldsMap,
+      };
+      if (Object.keys(childrenMap).length > 0) {
+        meta.children = childrenMap;
+      }
+      if (depth === 0 && baseContainerDepth === 1 && !msg) {
+        this.cachedMeta = meta;
+      }
+      return meta;
+    } finally {
+      if (msg && typeof msg === 'object') {
+        activeMsgs.delete(msg);
+      }
     }
-    const meta: SchemaMeta = {
-      typeName: this.shortName,
-      fields: fieldsMap,
-    };
-    if (Object.keys(childrenMap).length > 0) {
-      meta.children = childrenMap;
-    }
-    if (depth === 0 && baseContainerDepth === 1 && !msg) {
-      this.cachedMeta = meta;
-    }
-    return meta;
   }
 
   private getCachedField0Det(): Uint8Array {
@@ -1512,7 +1620,7 @@ export class MessageSchema<
       }
     }
     if (this.generatedHooks?.encode !== undefined && (!selfDescribing || !this.isCyclicOrDeep())) {
-      this.generatedHooks.encode(enc, msg, options);
+      this.generatedHooks.encode(enc, msg, options, 0, new Set<object>());
       return;
     }
     const rootCoveredHops = Math.floor((MaxNestingDepth - 2) / 2);
@@ -1524,6 +1632,7 @@ export class MessageSchema<
       selfDescribing,
       0,
       rootCoveredHops,
+      new Set<object>(),
     );
   }
 
@@ -1538,111 +1647,159 @@ export class MessageSchema<
     selfDescribing = false,
     msgDepth = 0,
     coveredHops = 0,
+    visiting?: Set<object>,
   ): void {
-    let activeCovered = coveredHops;
-    if (selfDescribing && activeCovered < 0 && msgDepth + 2 <= MaxNestingDepth) {
-      const baseDepth = msgDepth + 1;
-      writeField0SchemaMeta(enc, this.getSchemaMeta(0, msg, undefined, baseDepth), deterministic);
-      activeCovered = Math.floor((MaxNestingDepth - baseDepth - 1) / 2);
+    if (msgDepth > MaxNestingDepth) {
+      throw new Error(
+        `omnibuf: encoding nesting depth ${msgDepth} exceeds MaxNestingDepth (${MaxNestingDepth})`,
+      );
     }
-    if (this.generatedHooks?.encode && (!selfDescribing || !this.isCyclicOrDeep())) {
-      this.generatedHooks.encode(enc, msg as Partial<T>, {
-        deterministic,
-        writeUnknownFields: writeUnknown,
-      });
-      return;
-    }
-    for (let i = 0; i < this.fields.length; i++) {
-      const f = this.fields[i]!;
-      const rawVal = getFieldFromMsg(msg, f);
-
-      if (f.oneof || f.explicitPresence) {
-        if (rawVal === undefined || rawVal === null) {
-          continue;
-        }
+    const activeVisiting = visiting ?? new Set<object>();
+    if (msg && typeof msg === 'object') {
+      if (activeVisiting.has(msg)) {
+        throw new Error('omnibuf: cyclic message reference detected during encoding');
       }
+      activeVisiting.add(msg);
+    }
+    try {
+      let activeCovered = coveredHops;
+      if (selfDescribing && activeCovered < 0 && msgDepth + 2 <= MaxNestingDepth) {
+        const baseDepth = msgDepth + 1;
+        writeField0SchemaMeta(enc, this.getSchemaMeta(0, msg, undefined, baseDepth), deterministic);
+        activeCovered = Math.floor((MaxNestingDepth - baseDepth - 1) / 2);
+      }
+      if (this.generatedHooks?.encode && (!selfDescribing || !this.isCyclicOrDeep())) {
+        activeVisiting.delete(msg);
+        this.generatedHooks.encode(
+          enc,
+          msg as Partial<T>,
+          {
+            deterministic,
+            writeUnknownFields: writeUnknown,
+          },
+          msgDepth,
+          activeVisiting,
+        );
+        return;
+      }
+      for (let i = 0; i < this.fields.length; i++) {
+        const f = this.fields[i]!;
+        const rawVal = getFieldFromMsg(msg, f);
 
-      if (f.effectiveType === 'submsg') {
-        if (rawVal === null || rawVal === undefined) {
-          if (f.optional || f.omitEmpty) {
+        if (f.oneof || f.explicitPresence) {
+          if (rawVal === undefined || rawVal === null) {
             continue;
           }
         }
-        const subSchema = f.resolveSubSchema?.();
-        if (!subSchema) continue;
+
+        if (f.effectiveType === 'submsg') {
+          if (rawVal === null || rawVal === undefined) {
+            if (f.optional || f.omitEmpty) {
+              continue;
+            }
+          }
+          const subSchema = f.resolveSubSchema?.();
+          if (!subSchema) continue;
+          if (
+            f.omitEmpty &&
+            !f.oneof &&
+            rawVal &&
+            subSchema.isEmptyInstance(rawVal as Record<string, unknown>, msgDepth + 1)
+          ) {
+            continue;
+          }
+          enc.beginSubMsg(f.fieldNum);
+          if (rawVal) {
+            subSchema.encodeBody(
+              enc,
+              rawVal as Record<string, unknown>,
+              deterministic,
+              writeUnknown,
+              selfDescribing,
+              msgDepth + 1,
+              activeCovered - 1,
+              activeVisiting,
+            );
+          } else if (!f.optional) {
+            subSchema.encodeBody(
+              enc,
+              subSchema.create() as Record<string, unknown>,
+              deterministic,
+              writeUnknown,
+              selfDescribing,
+              msgDepth + 1,
+              activeCovered - 1,
+              activeVisiting,
+            );
+          }
+          enc.endSubMsg();
+          continue;
+        }
+
         if (
           f.omitEmpty &&
           !f.oneof &&
-          rawVal &&
-          subSchema.isEmptyInstance(rawVal as Record<string, unknown>)
+          !f.explicitPresence &&
+          isFieldValueEmpty(f, rawVal, msgDepth)
         ) {
           continue;
         }
-        enc.beginSubMsg(f.fieldNum);
-        if (rawVal) {
-          subSchema.encodeBody(
-            enc,
-            rawVal as Record<string, unknown>,
-            deterministic,
-            writeUnknown,
-            selfDescribing,
-            msgDepth + 1,
-            activeCovered - 1,
-          );
-        } else if (!f.optional) {
-          subSchema.encodeBody(
-            enc,
-            subSchema.create() as Record<string, unknown>,
-            deterministic,
-            writeUnknown,
-            selfDescribing,
-            msgDepth + 1,
-            activeCovered - 1,
-          );
+
+        encodeFieldValue(
+          enc,
+          f,
+          rawVal,
+          deterministic,
+          writeUnknown,
+          selfDescribing,
+          msgDepth,
+          activeCovered,
+          activeVisiting,
+        );
+      }
+
+      if (writeUnknown && msg && Array.isArray(msg.$unknown)) {
+        const unknown: UnknownField[] = msg.$unknown;
+        for (let i = 0; i < unknown.length; i++) {
+          const uf = unknown[i]!;
+          enc.writeTag(uf.no, uf.wireType);
+          enc.writeRaw(uf.data);
         }
-        enc.endSubMsg();
-        continue;
       }
-
-      if (f.omitEmpty && !f.oneof && !f.explicitPresence && isFieldValueEmpty(f, rawVal)) {
-        continue;
-      }
-
-      encodeFieldValue(
-        enc,
-        f,
-        rawVal,
-        deterministic,
-        writeUnknown,
-        selfDescribing,
-        msgDepth,
-        activeCovered,
-      );
-    }
-
-    if (writeUnknown && msg && Array.isArray(msg.$unknown)) {
-      const unknown: UnknownField[] = msg.$unknown;
-      for (let i = 0; i < unknown.length; i++) {
-        const uf = unknown[i]!;
-        enc.writeTag(uf.no, uf.wireType);
-        enc.writeRaw(uf.data);
+    } finally {
+      if (msg && typeof msg === 'object') {
+        activeVisiting.delete(msg);
       }
     }
   }
 
-  isEmptyInstance(msg: Record<string, unknown>): boolean {
+  isEmptyInstance(msg: Record<string, unknown>, depth = 0, visiting?: Set<object>): boolean {
     if (!msg) return true;
-    for (const f of this.fields) {
-      const val = getFieldFromMsg(msg, f);
-      if (f.oneof || f.explicitPresence) {
-        if (val !== undefined && val !== null) return false;
-        continue;
-      }
-      if (!isFieldValueEmpty(f, val)) {
-        return false;
-      }
+    if (depth > MaxNestingDepth) {
+      throw new Error(
+        `omnibuf: nesting depth ${depth} exceeds MaxNestingDepth (${MaxNestingDepth})`,
+      );
     }
-    return true;
+    const activeVisiting = visiting ?? new Set<object>();
+    if (activeVisiting.has(msg)) {
+      throw new Error('omnibuf: cyclic message reference detected');
+    }
+    activeVisiting.add(msg);
+    try {
+      for (const f of this.fields) {
+        const val = getFieldFromMsg(msg, f);
+        if (f.oneof || f.explicitPresence) {
+          if (val !== undefined && val !== null) return false;
+          continue;
+        }
+        if (!isFieldValueEmpty(f, val, depth, activeVisiting)) {
+          return false;
+        }
+      }
+      return true;
+    } finally {
+      activeVisiting.delete(msg);
+    }
   }
 
   /**
@@ -1655,19 +1812,39 @@ export class MessageSchema<
     options?: BinaryReadOptions,
     startOffset = 0,
     endOffset = data.length,
+    budget?: DecodeBudget,
   ): T {
+    const maxDepth = validateRecursionLimit(options?.recursionLimit);
+    if (depth === 0) {
+      const maxMsgBytes = validateMaxMessageBytes(options?.maxMessageBytes);
+      if (endOffset - startOffset > maxMsgBytes) {
+        throw new Error(
+          `omnibuf: message size ${endOffset - startOffset} exceeds maxMessageBytes (${maxMsgBytes})`,
+        );
+      }
+    }
+    const activeBudget = budget ?? createDecodeBudget(options);
     if (
       this.generatedHooks?.decode !== undefined &&
       startOffset === 0 &&
       endOffset === data.length
     ) {
-      return this.generatedHooks.decode(data, target, depth, options);
+      return this.generatedHooks.decode(
+        data,
+        target,
+        depth,
+        options,
+        0,
+        data.length,
+        undefined,
+        activeBudget,
+      );
     }
-    const maxDepth = options?.recursionLimit ?? MaxNestingDepth;
     const readUnknown = options?.readUnknownFields ?? true;
     if (depth > maxDepth) {
       throw new Error(`omnibuf: nesting depth ${depth} exceeds MaxNestingDepth (${maxDepth})`);
     }
+    activeBudget.consume(1, 64);
     const out: Record<string, unknown> = (target ?? this.create()) as Record<string, unknown>;
     if (target) {
       if (this.defaultProto && Object.getPrototypeOf(out) === Object.prototype) {
@@ -1741,6 +1918,7 @@ export class MessageSchema<
       const wt = tag & 0x0f;
 
       if (fieldNum === 0) {
+        activeBudget.consume(1);
         const nextPos = validateField0At(data, pos, wt, depth, maxDepth, n);
         if (nextPos < 0) {
           throw new Error(`omnibuf: invalid Field #0 at ${pos}`);
@@ -1757,8 +1935,9 @@ export class MessageSchema<
       ) {
         const valStart = pos;
         const valBuf = n === data.length ? data : data.subarray(0, n);
-        pos = validateValue(valBuf, pos, wt, depth, maxDepth);
+        pos = validateValue(valBuf, pos, wt, depth, maxDepth, activeBudget);
         if (readUnknown) {
+          activeBudget.consume(1, 32 + (pos - valStart));
           if (!unknownFields) unknownFields = [];
           unknownFields.push({
             no: fieldNum,
@@ -1797,6 +1976,7 @@ export class MessageSchema<
           maxDepth,
           options,
           n,
+          activeBudget,
         );
         setFieldOnObj(out, f, box[f.propKey]);
       } else {
@@ -1811,6 +1991,7 @@ export class MessageSchema<
           maxDepth,
           options,
           n,
+          activeBudget,
         );
       }
     }
@@ -1972,19 +2153,26 @@ function initFieldValue(f: CompiledField, val: unknown): unknown {
   }
 }
 
-function cloneFieldValue(f: CompiledField, val: unknown): unknown {
+function cloneFieldValue(
+  f: CompiledField,
+  val: unknown,
+  depth = 0,
+  visiting?: Set<object>,
+): unknown {
   if (val === null || val === undefined) {
     return f.effectiveType === 'submsg' && f.optional ? null : defaultFieldValue(f);
   }
   if (f.effectiveType === 'submsg') {
     const sub = f.resolveSubSchema?.();
-    return sub ? sub.clone(val as object) : { ...(val as Record<string, unknown>) };
+    return sub
+      ? sub.clone(val as object, depth + 1, visiting)
+      : { ...(val as Record<string, unknown>) };
   }
   if (f.effectiveType === 'submsg[]') {
     const sub = f.resolveSubSchema?.();
     if (!Array.isArray(val)) return [];
     return sub
-      ? val.map((item) => sub.clone(item as object))
+      ? val.map((item) => sub.clone(item as object, depth + 2, visiting))
       : val.map((x) => ({ ...(x as Record<string, unknown>) }));
   }
   if (f.effectiveType === 'bytes') {
@@ -2004,13 +2192,13 @@ function cloneFieldValue(f: CompiledField, val: unknown): unknown {
     if (val instanceof Map) {
       const m = new Map<unknown, unknown>();
       for (const [k, v] of val.entries()) {
-        m.set(k, isSubMsgVal ? sub.clone(v as object) : v);
+        m.set(k, isSubMsgVal ? sub.clone(v as object, depth + 2, visiting) : v);
       }
       return m;
     }
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-      const cloned = isSubMsgVal ? sub.clone(v as object) : v;
+      const cloned = isSubMsgVal ? sub.clone(v as object, depth + 2, visiting) : v;
       if (k === '__proto__') {
         Object.defineProperty(out, k, {
           value: cloned,
@@ -2061,12 +2249,17 @@ function fieldValuesEqual(
   a: unknown,
   b: unknown,
   options?: { unknown?: boolean },
+  depth = 0,
+  visitingA?: Set<object>,
+  visitingB?: Set<object>,
 ): boolean {
   if (f.effectiveType === 'submsg') {
     const sub = f.resolveSubSchema?.();
     if (!a && !b) return true;
     if (!a || !b) return false;
-    return sub ? sub.equals(a as object, b as object, options) : a === b;
+    return sub
+      ? sub.equals(a as object, b as object, options, depth + 1, visitingA, visitingB)
+      : a === b;
   }
   if (f.effectiveType === 'submsg[]') {
     const sub = f.resolveSubSchema?.();
@@ -2074,7 +2267,12 @@ function fieldValuesEqual(
     const arrB = Array.isArray(b) ? b : [];
     if (arrA.length !== arrB.length) return false;
     for (let i = 0; i < arrA.length; i++) {
-      if (sub && !sub.equals(arrA[i] as object, arrB[i] as object, options)) return false;
+      if (
+        sub &&
+        !sub.equals(arrA[i] as object, arrB[i] as object, options, depth + 2, visitingA, visitingB)
+      ) {
+        return false;
+      }
     }
     return true;
   }
@@ -2107,7 +2305,9 @@ function fieldValuesEqual(
       if (!entriesB.has(k)) return false;
       const vb = entriesB.get(k);
       if (isSubMsgVal) {
-        if (!sub.equals(va as object, vb as object, options)) return false;
+        if (!sub.equals(va as object, vb as object, options, depth + 2, visitingA, visitingB)) {
+          return false;
+        }
       } else if (!scalarValuesEqual(va, vb)) {
         return false;
       }
@@ -2188,7 +2388,12 @@ function defaultFieldValue(
   }
 }
 
-function isFieldValueEmpty(f: CompiledField, val: unknown): boolean {
+function isFieldValueEmpty(
+  f: CompiledField,
+  val: unknown,
+  depth = 0,
+  visiting?: Set<object>,
+): boolean {
   if (val === null || val === undefined) return true;
   if (f.effectiveType.endsWith('[]')) {
     return !Array.isArray(val) && !ArrayBuffer.isView(val)
@@ -2208,7 +2413,7 @@ function isFieldValueEmpty(f: CompiledField, val: unknown): boolean {
       return (val as Uint8Array).length === 0;
     case 'submsg': {
       const sub = f.resolveSubSchema?.();
-      return sub ? sub.isEmptyInstance(val as Record<string, unknown>) : true;
+      return sub ? sub.isEmptyInstance(val as Record<string, unknown>, depth + 1, visiting) : true;
     }
     case 'float32':
     case 'float64':
@@ -2227,8 +2432,17 @@ function encodeFieldValue(
   selfDescribing = false,
   msgDepth = 0,
   coveredHops = 0,
+  visiting?: Set<object>,
 ): void {
   const fnum = f.fieldNum;
+  if (
+    (f.effectiveType.endsWith('[]') || f.effectiveType === 'map') &&
+    msgDepth + 1 > MaxNestingDepth
+  ) {
+    throw new Error(
+      `omnibuf: encoding nesting depth ${msgDepth + 1} exceeds MaxNestingDepth (${MaxNestingDepth})`,
+    );
+  }
   switch (f.effectiveType) {
     case 'uint32':
       enc.writeUint(fnum, Number(rawVal ?? 0) >>> 0);
@@ -2341,6 +2555,7 @@ function encodeFieldValue(
             selfDescribing,
             msgDepth + 2,
             coveredHops - 1,
+            visiting,
           );
         }
         enc.endSubMsgElem();
@@ -2358,6 +2573,7 @@ function encodeFieldValue(
         selfDescribing,
         msgDepth,
         coveredHops,
+        visiting,
       );
       break;
     }
@@ -2461,6 +2677,7 @@ function encodeMapField(
   selfDescribing = false,
   msgDepth = 0,
   coveredHops = 0,
+  visiting?: Set<object>,
 ): void {
   const keyWT = f.mapKeyWT ?? WireString;
   const valWT = f.mapValWT ?? WireUint;
@@ -2499,6 +2716,7 @@ function encodeMapField(
           selfDescribing,
           msgDepth + 2,
           coveredHops - 1,
+          visiting,
         );
       }
       enc.endContainer();
@@ -2518,8 +2736,9 @@ function decodeCompiledFieldValue(
   alreadySeen: boolean,
   depth: number,
   maxDepth: number,
-  options?: BinaryReadOptions,
-  endLimit = data.length,
+  options: BinaryReadOptions | undefined,
+  endLimit: number,
+  budget: DecodeBudget,
 ): number {
   const key = f.propKey;
   const n = endLimit;
@@ -2579,16 +2798,19 @@ function decodeCompiledFieldValue(
         const sStart = pos + 1;
         const sEnd = sStart + sLen;
         if (sEnd <= n) {
+          budget.consumeBytes(sLen);
           out[key] = decodeUTF8(data, sStart, sEnd);
           return sEnd;
         }
       }
       const [s, nextPos] = readLenSlice(data, pos, 0, n);
+      budget.consumeBytes(s.length);
       out[key] = decodeUTF8(s);
       return nextPos;
     }
     case 'bytes': {
       const [b, nextPos] = readLenSlice(data, pos, 0, n);
+      budget.consumeBytes(b.length);
       out[key] = options?.zeroCopy ? b : b.slice();
       return nextPos;
     }
@@ -2643,7 +2865,7 @@ function decodeCompiledFieldValue(
     case 'string[]': {
       const [body, nextPos] = readLenSlice(data, pos, 2, n);
       const prev: string[] = alreadySeen && Array.isArray(out[key]) ? out[key] : [];
-      const [arr, ok] = appendStringArrBody(prev, body);
+      const [arr, ok] = appendStringArrBody(prev, body, budget);
       if (!ok) throw new Error(`omnibuf: invalid string array at ${pos}`);
       out[key] = arr;
       return nextPos;
@@ -2651,7 +2873,7 @@ function decodeCompiledFieldValue(
     case 'bytes[]': {
       const [body, nextPos] = readLenSlice(data, pos, 2, n);
       const prev: Uint8Array[] = alreadySeen && Array.isArray(out[key]) ? out[key] : [];
-      const [arr, ok] = appendBytesArrBody(prev, body, Boolean(options?.zeroCopy));
+      const [arr, ok] = appendBytesArrBody(prev, body, Boolean(options?.zeroCopy), budget);
       if (!ok) throw new Error(`omnibuf: invalid bytes array at ${pos}`);
       out[key] = arr;
       return nextPos;
@@ -2659,7 +2881,7 @@ function decodeCompiledFieldValue(
     case 'bool[]': {
       const [body, nextPos] = readLenSlice(data, pos, 2, n);
       const prev: boolean[] = alreadySeen && Array.isArray(out[key]) ? out[key] : [];
-      const [arr, ok] = appendBoolArrBody(prev, body);
+      const [arr, ok] = appendBoolArrBody(prev, body, budget);
       if (!ok) throw new Error(`omnibuf: invalid bool array at ${pos}`);
       out[key] = arr;
       return nextPos;
@@ -2667,7 +2889,7 @@ function decodeCompiledFieldValue(
     case 'uint32[]': {
       const [body, nextPos] = readLenSlice(data, pos, 2, n);
       const prev: number[] = alreadySeen && Array.isArray(out[key]) ? out[key] : [];
-      const [arr, ok] = appendUint32ArrBody(prev, body);
+      const [arr, ok] = appendUint32ArrBody(prev, body, budget);
       if (!ok) throw new Error(`omnibuf: invalid uint32 array at ${pos}`);
       out[key] = arr;
       return nextPos;
@@ -2675,7 +2897,7 @@ function decodeCompiledFieldValue(
     case 'enum[]': {
       const [body, nextPos] = readLenSlice(data, pos, 2, n);
       const prev: number[] = alreadySeen && Array.isArray(out[key]) ? out[key] : [];
-      const [arr, ok] = appendEnumArrBody(prev, body);
+      const [arr, ok] = appendEnumArrBody(prev, body, budget);
       if (!ok) throw new Error(`omnibuf: invalid enum array at ${pos}`);
       out[key] = arr;
       return nextPos;
@@ -2684,7 +2906,7 @@ function decodeCompiledFieldValue(
       const [body, nextPos] = readLenSlice(data, pos, 2, n);
       const prev: (number | bigint)[] = alreadySeen && Array.isArray(out[key]) ? out[key] : [];
       const startLen = prev.length;
-      const [arr, ok] = appendUintArrAutoBody(prev, body);
+      const [arr, ok] = appendUintArrAutoBody(prev, body, budget);
       if (!ok) throw new Error(`omnibuf: invalid uint64 array at ${pos}`);
       if (f.useBigInt) {
         for (let i = startLen; i < arr.length; i++) {
@@ -2698,7 +2920,7 @@ function decodeCompiledFieldValue(
     case 'int32[]': {
       const [body, nextPos] = readLenSlice(data, pos, 2, n);
       const prev: number[] = alreadySeen && Array.isArray(out[key]) ? out[key] : [];
-      const [arr, ok] = appendEnumArrBody(prev, body);
+      const [arr, ok] = appendEnumArrBody(prev, body, budget);
       if (!ok) throw new Error(`omnibuf: invalid sint32 array at ${pos}`);
       out[key] = arr;
       return nextPos;
@@ -2708,7 +2930,7 @@ function decodeCompiledFieldValue(
       const [body, nextPos] = readLenSlice(data, pos, 2, n);
       const prev: (number | bigint)[] = alreadySeen && Array.isArray(out[key]) ? out[key] : [];
       const startLen = prev.length;
-      const [arr, ok] = appendSintArrAutoBody(prev, body);
+      const [arr, ok] = appendSintArrAutoBody(prev, body, budget);
       if (!ok) throw new Error(`omnibuf: invalid sint array at ${pos}`);
       if (f.useBigInt) {
         for (let i = startLen; i < arr.length; i++) {
@@ -2721,7 +2943,7 @@ function decodeCompiledFieldValue(
     case 'float32[]': {
       const [body, nextPos] = readLenSlice(data, pos, 2, n);
       const prev: number[] = alreadySeen && Array.isArray(out[key]) ? out[key] : [];
-      const [arr, ok] = appendFloat32ArrBody(prev, body);
+      const [arr, ok] = appendFloat32ArrBody(prev, body, budget);
       if (!ok) throw new Error(`omnibuf: invalid float32 array at ${pos}`);
       out[key] = arr;
       return nextPos;
@@ -2732,6 +2954,7 @@ function decodeCompiledFieldValue(
       if (!ok || elemType !== WireFixed32 || body.length - startP !== c * 4) {
         throw new Error(`omnibuf: invalid fixed32 array at ${pos}`);
       }
+      budget.consume(c, 8);
       const prev: number[] = alreadySeen && Array.isArray(out[key]) ? out[key] : [];
       for (let i = 0; i < c; i++) {
         const off = startP + i * 4;
@@ -2749,6 +2972,7 @@ function decodeCompiledFieldValue(
       if (!ok || elemType !== WireSfixed32 || body.length - startP !== c * 4) {
         throw new Error(`omnibuf: invalid sfixed32 array at ${pos}`);
       }
+      budget.consume(c, 8);
       const prev: number[] = alreadySeen && Array.isArray(out[key]) ? out[key] : [];
       for (let i = 0; i < c; i++) {
         const off = startP + i * 4;
@@ -2762,7 +2986,7 @@ function decodeCompiledFieldValue(
     case 'float64[]': {
       const [body, nextPos] = readLenSlice(data, pos, 2, n);
       const prev: number[] = alreadySeen && Array.isArray(out[key]) ? out[key] : [];
-      const [arr, ok] = appendFloat64ArrBody(prev, body);
+      const [arr, ok] = appendFloat64ArrBody(prev, body, budget);
       if (!ok) throw new Error(`omnibuf: invalid float64 array at ${pos}`);
       out[key] = arr;
       return nextPos;
@@ -2776,6 +3000,7 @@ function decodeCompiledFieldValue(
       if (!ok || elemType !== expElemType || body.length - startP !== c * 8) {
         throw new Error(`omnibuf: invalid fixed64 array at ${pos}`);
       }
+      budget.consume(c, 8);
       const prev: (number | bigint)[] = alreadySeen && Array.isArray(out[key]) ? out[key] : [];
       for (let i = 0; i < c; i++) {
         const off = startP + i * 8;
@@ -2819,7 +3044,7 @@ function decodeCompiledFieldValue(
           const sStart = pos + 1;
           const sEnd = sStart + subLen;
           if (sEnd <= n) {
-            out[key] = subSchema.decode(data, targetSub, depth + 1, subOpts, sStart, sEnd);
+            out[key] = subSchema.decode(data, targetSub, depth + 1, subOpts, sStart, sEnd, budget);
             return sEnd;
           }
         } else if ((lb & 2) !== 0 && pos + 2 <= n) {
@@ -2827,13 +3052,21 @@ function decodeCompiledFieldValue(
           const sStart = pos + 2;
           const sEnd = sStart + subLen;
           if (sEnd <= n) {
-            out[key] = subSchema.decode(data, targetSub, depth + 1, subOpts, sStart, sEnd);
+            out[key] = subSchema.decode(data, targetSub, depth + 1, subOpts, sStart, sEnd, budget);
             return sEnd;
           }
         }
       }
       const [subBytes, nextPos] = readLenSlice(data, pos, 0, n);
-      out[key] = subSchema.decode(subBytes, targetSub, depth + 1, subOpts);
+      out[key] = subSchema.decode(
+        subBytes,
+        targetSub,
+        depth + 1,
+        subOpts,
+        0,
+        subBytes.length,
+        budget,
+      );
       return nextPos;
     }
     case 'submsg[]': {
@@ -2862,6 +3095,7 @@ function decodeCompiledFieldValue(
           const elemCount = data[arrStart + 1]! >>> 1;
           let p = arrStart + 2;
           if (elemCount <= arrEnd - p && (elemCount > 0 || p === arrEnd)) {
+            budget.consume(elemCount, 8);
             const elems: unknown[] = alreadySeen && Array.isArray(out[key]) ? out[key] : [];
             const origLen = elems.length;
             for (let i = 0; i < elemCount; i++) {
@@ -2895,7 +3129,15 @@ function decodeCompiledFieldValue(
                 throw new Error(`omnibuf: corrupt submsg array at ${pos}`);
               }
               elems.push(
-                subSchema.decode(data, subSchema.create(), depth + 2, options, p, p + elNum),
+                subSchema.decode(
+                  data,
+                  subSchema.create(),
+                  depth + 2,
+                  options,
+                  p,
+                  p + elNum,
+                  budget,
+                ),
               );
               p += elNum;
             }
@@ -2913,6 +3155,7 @@ function decodeCompiledFieldValue(
       if (!ok) {
         throw new Error(`omnibuf: corrupt submsg array at ${pos}`);
       }
+      budget.consume(elemCount, 8);
       const elems: unknown[] = alreadySeen && Array.isArray(out[key]) ? out[key] : [];
       let [, , p] = parseArrayHeader(arrPayload);
       for (let i = 0; i < elemCount; i++) {
@@ -2926,6 +3169,7 @@ function decodeCompiledFieldValue(
           options,
           p,
           p + elNum,
+          budget,
         );
         elems.push(elemObj);
         p += elNum;
@@ -2935,7 +3179,7 @@ function decodeCompiledFieldValue(
     }
     case 'map': {
       const [body, nextPos] = readLenSlice(data, pos, 3, n);
-      decodeMapFieldBody(f, out, body, alreadySeen, depth + 1, options);
+      decodeMapFieldBody(f, out, body, alreadySeen, depth + 1, options, budget);
       return nextPos;
     }
   }
@@ -2947,7 +3191,8 @@ function decodeMapScalarEntry(
   wt: number,
   subSchema: MessageSchema<object> | undefined,
   depth: number,
-  options?: BinaryReadOptions,
+  options: BinaryReadOptions | undefined,
+  budget: DecodeBudget,
 ): [val: unknown, nextPos: number] {
   switch (wt) {
     case WireString: {
@@ -2956,14 +3201,17 @@ function decodeMapScalarEntry(
         const sStart = p + 1;
         const sEnd = sStart + sLen;
         if (sEnd <= body.length) {
+          budget.consumeBytes(sLen);
           return [decodeUTF8(body, sStart, sEnd), sEnd];
         }
       }
       const [sBytes, nextP] = readLenSlice(body, p, 0);
+      budget.consumeBytes(sBytes.length);
       return [decodeUTF8(sBytes), nextP];
     }
     case WireBytes: {
       const [bBytes, nextP] = readLenSlice(body, p, 0);
+      budget.consumeBytes(bBytes.length);
       return [options?.zeroCopy ? bBytes : bBytes.slice(), nextP];
     }
     case WireUint: {
@@ -3016,7 +3264,15 @@ function decodeMapScalarEntry(
       if (!subSchema) {
         throw new Error(`omnibuf: missing subSchema for WireMap submsg value`);
       }
-      const subObj = subSchema.decode(subBytes, subSchema.create(), depth + 1, options);
+      const subObj = subSchema.decode(
+        subBytes,
+        subSchema.create(),
+        depth + 1,
+        options,
+        0,
+        subBytes.length,
+        budget,
+      );
       return [subObj, nextP];
     }
     default:
@@ -3064,7 +3320,8 @@ function decodeMapFieldBody(
   body: Uint8Array,
   alreadySeen: boolean,
   depth: number,
-  options?: BinaryReadOptions,
+  options: BinaryReadOptions | undefined,
+  budget: DecodeBudget,
 ): void {
   const expKeyWT = f.mapKeyWT ?? WireString;
   const expValWT = f.mapValWT ?? WireUint;
@@ -3109,9 +3366,18 @@ function decodeMapFieldBody(
 
   let p = 2 + cn;
   const c = Number(count);
+  budget.consume(c, 16);
   for (let i = 0; i < c; i++) {
-    const [kv, nextP] = decodeMapScalarEntry(body, p, expKeyWT, undefined, depth, options);
-    const [rawVv, nextP2] = decodeMapScalarEntry(body, nextP, expValWT, subSchema, depth, options);
+    const [kv, nextP] = decodeMapScalarEntry(body, p, expKeyWT, undefined, depth, options, budget);
+    const [rawVv, nextP2] = decodeMapScalarEntry(
+      body,
+      nextP,
+      expValWT,
+      subSchema,
+      depth,
+      options,
+      budget,
+    );
     const vv = convertMapScalarValue(
       isVal64 ? BigInt(rawVv as string | number | bigint | boolean) : rawVv,
       f.mapValType,

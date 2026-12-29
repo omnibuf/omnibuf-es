@@ -47,6 +47,110 @@ export type WireType =
 export const MaxNestingDepth = 32;
 
 /**
+ * Default maximum input packet size in bytes (64 MiB).
+ */
+export const DefaultMaxMessageBytes = 64 * 1024 * 1024;
+
+/**
+ * Default maximum cumulative decoded elements across containers and messages (16,777,216).
+ */
+export const DefaultMaxElements = 16 * 1024 * 1024;
+
+/**
+ * Default maximum cumulative estimated allocation bytes (64 MiB).
+ */
+export const DefaultMaxAllocBytes = 64 * 1024 * 1024;
+
+export interface DecodeBudgetOptions {
+  /** Maximum input packet size in bytes (defaults to `DefaultMaxMessageBytes` = 64 MiB). */
+  maxMessageBytes?: number;
+  /** Maximum cumulative decoded elements across all containers and messages (defaults to `DefaultMaxElements` = 16,777,216). */
+  maxElements?: number;
+  /** Maximum cumulative estimated allocation bytes (defaults to `DefaultMaxAllocBytes` = 64 MiB). */
+  maxAllocBytes?: number;
+}
+
+/**
+ * Shared cumulative element and allocation budget passed recursively across decoders and validators
+ * to prevent V8 heap OOM amplification from small-element or empty-submessage bombs.
+ */
+export class DecodeBudget {
+  readonly maxElements: number;
+  readonly maxAllocBytes: number;
+  elements = 0;
+  allocBytes = 0;
+
+  constructor(maxElements = DefaultMaxElements, maxAllocBytes = DefaultMaxAllocBytes) {
+    if (!Number.isInteger(maxElements) || maxElements < 0) {
+      throw new RangeError(
+        `omnibuf: maxElements must be a non-negative integer, got ${String(maxElements)}`,
+      );
+    }
+    if (!Number.isInteger(maxAllocBytes) || maxAllocBytes < 0) {
+      throw new RangeError(
+        `omnibuf: maxAllocBytes must be a non-negative integer, got ${String(maxAllocBytes)}`,
+      );
+    }
+    this.maxElements = maxElements;
+    this.maxAllocBytes = maxAllocBytes;
+  }
+
+  consume(count: number, bytesPerElement = 0): void {
+    if (count < 0 || count > this.maxElements - this.elements) {
+      throw new Error(
+        `omnibuf: allocation limit exceeded (cumulative elements > ${this.maxElements})`,
+      );
+    }
+    this.elements += count;
+    if (bytesPerElement > 0 && count > 0) {
+      const added = count * bytesPerElement;
+      if (added > this.maxAllocBytes - this.allocBytes) {
+        throw new Error(
+          `omnibuf: allocation limit exceeded (cumulative bytes > ${this.maxAllocBytes})`,
+        );
+      }
+      this.allocBytes += added;
+    }
+  }
+
+  consumeBytes(byteCount: number): void {
+    if (byteCount < 0 || byteCount > this.maxAllocBytes - this.allocBytes) {
+      throw new Error(
+        `omnibuf: allocation limit exceeded (cumulative bytes > ${this.maxAllocBytes})`,
+      );
+    }
+    this.allocBytes += byteCount;
+  }
+}
+
+export function validateRecursionLimit(limit: number | undefined): number {
+  if (limit === undefined) return MaxNestingDepth;
+  if (!Number.isInteger(limit) || limit < 1 || limit > MaxNestingDepth) {
+    throw new RangeError(
+      `omnibuf: recursionLimit must be an integer between 1 and ${MaxNestingDepth}, got ${String(limit)}`,
+    );
+  }
+  return limit;
+}
+
+export function validateMaxMessageBytes(limit: number | undefined): number {
+  if (limit === undefined) return DefaultMaxMessageBytes;
+  if (!Number.isInteger(limit) || limit < 0) {
+    throw new RangeError(
+      `omnibuf: maxMessageBytes must be a non-negative integer, got ${String(limit)}`,
+    );
+  }
+  return limit;
+}
+
+export function createDecodeBudget(options?: DecodeBudgetOptions): DecodeBudget {
+  return new DecodeBudget(
+    options?.maxElements ?? DefaultMaxElements,
+    options?.maxAllocBytes ?? DefaultMaxAllocBytes,
+  );
+}
+
+/**
  * Packs a 4-bit key wire type and 4-bit value wire type into a byte (legacy helper).
  */
 export function mapHeaderByte(keyType: number, valType: number): number {

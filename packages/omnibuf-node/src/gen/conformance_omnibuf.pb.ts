@@ -130,8 +130,15 @@ export function createConformanceRequest(
   return ConformanceRequestSchema.create(init);
 }
 
-export function minBytesConformanceRequest(msg: Partial<ConformanceRequest>): number {
-  let sz = 18;
+export function minBytesConformanceRequest(
+  msg: Partial<ConformanceRequest>,
+  depth = 0,
+  visiting?: globalThis.Set<object>,
+): number {
+  if (depth > $ob.MaxNestingDepth || (visiting !== undefined && visiting.has(msg))) {
+    throw new globalThis.Error('omnibuf: cyclic message reference or nesting depth limit exceeded');
+  }
+  let sz = 17;
   {
     const s = msg.testName ?? msg.test_name;
     if (typeof s === 'string') sz += s.length;
@@ -155,7 +162,14 @@ export function encodeConformanceRequest(
   enc: $ob.Encoder,
   msg: Partial<ConformanceRequest>,
   options?: $ob.MarshalOptions,
+  depth = 0,
+  visiting?: globalThis.Set<object>,
 ): void {
+  if (depth > $ob.MaxNestingDepth) {
+    throw new globalThis.Error(
+      `omnibuf: encoding nesting depth ${depth} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+    );
+  }
   enc.writeString(1, msg.testName ?? msg.test_name ?? '');
   enc.writeString(2, msg.messageType ?? msg.message_type ?? '');
   enc.writeInt(3, globalThis.Number(msg.tier ?? 0) | 0);
@@ -165,9 +179,9 @@ export function encodeConformanceRequest(
   );
   enc.writeBytes(5, msg.omnibufPayload ?? msg.omnibuf_payload ?? new globalThis.Uint8Array(0));
   enc.writeString(6, msg.jsonPayload ?? msg.json_payload ?? '');
-  enc.writeBool(7, globalThis.Boolean(msg.selfDescribing ?? msg.self_describing));
-  enc.writeBool(8, globalThis.Boolean(msg.testOpaqueSplice ?? msg.test_opaque_splice));
-  enc.writeBool(9, globalThis.Boolean(msg.testOpaqueSpliceShrink ?? msg.test_opaque_splice_shrink));
+  enc.writeBool(7, !!(msg.selfDescribing ?? msg.self_describing));
+  enc.writeBool(8, !!(msg.testOpaqueSplice ?? msg.test_opaque_splice));
+  enc.writeBool(9, !!(msg.testOpaqueSpliceShrink ?? msg.test_opaque_splice_shrink));
   if (options?.writeUnknownFields && globalThis.Array.isArray((msg as any).$unknown)) {
     for (const uf of (msg as any).$unknown as $ob.UnknownField[]) {
       enc.writeTag(uf.no, uf.wireType);
@@ -202,15 +216,28 @@ export function decodeConformanceRequest(
   options?: $ob.BinaryReadOptions,
   startPos = 0,
   endPos = buf.length,
+  dv?: globalThis.DataView,
+  budget?: $ob.DecodeBudget,
 ): ConformanceRequest {
-  const maxDepth = options?.recursionLimit ?? $ob.MaxNestingDepth;
+  const maxDepth = $ob.validateRecursionLimit(options?.recursionLimit);
+  if (depth === 0) {
+    const maxMsgBytes = $ob.validateMaxMessageBytes(options?.maxMessageBytes);
+    if (endPos - startPos > maxMsgBytes) {
+      throw new globalThis.Error(
+        `omnibuf: message size ${endPos - startPos} exceeds maxMessageBytes (${maxMsgBytes})`,
+      );
+    }
+  }
   const readUnknown = options?.readUnknownFields ?? true;
   if (depth > maxDepth) {
     throw new globalThis.Error(
       `omnibuf: nesting depth ${depth} exceeds MaxNestingDepth (${maxDepth})`,
     );
   }
+  const activeBudget = budget ?? $ob.createDecodeBudget(options);
+  activeBudget.consume(1, 64);
   const out: ConformanceRequest = target ?? new ConformanceRequestMsg();
+  let unknownFields: $ob.UnknownField[] | null = null;
   if (target !== undefined) {
     if (!(out instanceof ConformanceRequestMsg)) {
       globalThis.Object.setPrototypeOf(out, ConformanceRequestMsg.prototype);
@@ -230,13 +257,10 @@ export function decodeConformanceRequest(
       globalThis.Object.assign(out, new ConformanceRequestMsg());
       if (globalThis.Object.hasOwn(out, '$unknown')) delete (out as any).$unknown;
     }
+    if (globalThis.Array.isArray((out as any).$unknown)) unknownFields = (out as any).$unknown;
   }
   const n = endPos;
   let pos = startPos;
-  let unknownFields: $ob.UnknownField[] | null =
-    target !== undefined && globalThis.Array.isArray((out as any).$unknown)
-      ? (out as any).$unknown
-      : null;
   while (pos < n) {
     let tag = 0;
     const b0 = buf[pos]!;
@@ -255,6 +279,7 @@ export function decodeConformanceRequest(
     }
     switch (tag) {
       case 12: {
+        activeBudget.consume(1);
         const nextPos = $ob.validateField0At(buf, pos, 12, depth, maxDepth, n);
         if (nextPos < 0) throw new globalThis.Error('omnibuf: invalid Field #0');
         pos = nextPos;
@@ -267,10 +292,12 @@ export function decodeConformanceRequest(
           const sLen = sb >>> 1;
           pos += 1;
           if (pos + sLen > n) throw new globalThis.Error('omnibuf: truncated string');
+          activeBudget.consumeBytes(sLen);
           out.testName = $ob.decodeUTF8Len(buf, pos, sLen);
           pos += sLen;
         } else {
           const [s, nextPos] = $ob.readLenSlice(buf, pos, 0, n);
+          activeBudget.consumeBytes(s.length);
           out.testName = $ob.decodeUTF8(s);
           pos = nextPos;
         }
@@ -283,10 +310,12 @@ export function decodeConformanceRequest(
           const sLen = sb >>> 1;
           pos += 1;
           if (pos + sLen > n) throw new globalThis.Error('omnibuf: truncated string');
+          activeBudget.consumeBytes(sLen);
           out.messageType = $ob.decodeUTF8Len(buf, pos, sLen);
           pos += sLen;
         } else {
           const [s, nextPos] = $ob.readLenSlice(buf, pos, 0, n);
+          activeBudget.consumeBytes(s.length);
           out.messageType = $ob.decodeUTF8(s);
           pos = nextPos;
         }
@@ -352,6 +381,7 @@ export function decodeConformanceRequest(
       }
       case 91: {
         const [b, nextPos] = $ob.readLenSlice(buf, pos, 0, n);
+        activeBudget.consumeBytes(b.length);
         out.omnibufPayload = options?.zeroCopy ? b : b.slice();
         pos = nextPos;
         break;
@@ -363,10 +393,12 @@ export function decodeConformanceRequest(
           const sLen = sb >>> 1;
           pos += 1;
           if (pos + sLen > n) throw new globalThis.Error('omnibuf: truncated string');
+          activeBudget.consumeBytes(sLen);
           out.jsonPayload = $ob.decodeUTF8Len(buf, pos, sLen);
           pos += sLen;
         } else {
           const [s, nextPos] = $ob.readLenSlice(buf, pos, 0, n);
+          activeBudget.consumeBytes(s.length);
           out.jsonPayload = $ob.decodeUTF8(s);
           pos = nextPos;
         }
@@ -407,8 +439,10 @@ export function decodeConformanceRequest(
           wt,
           depth,
           maxDepth,
+          activeBudget,
         );
         if (readUnknown) {
+          activeBudget.consume(1, 32 + (pos - valStart));
           if (!unknownFields) unknownFields = [];
           unknownFields.push({
             no: fieldNum,
@@ -677,6 +711,12 @@ export class OpaqueConformanceRequest {
     this._dirtyMask |= 1 << 9;
   }
 
+  /** @internal */
+  _isDirty(): boolean {
+    if (this._dirtyMask !== 0) return true;
+    return false;
+  }
+
   marshal(options?: $ob.MarshalOptions): globalThis.Uint8Array {
     let outBuf: globalThis.Uint8Array;
     if (this._dirtyMask !== 0) {
@@ -687,23 +727,23 @@ export class OpaqueConformanceRequest {
         (enc, fnum) => {
           switch (fnum) {
             case 1: {
-              const msg = { testName: this._testName! } as Partial<ConformanceRequest>;
+              const msg = { testName: this._testName } as Partial<ConformanceRequest>;
               enc.writeString(1, msg.testName ?? msg.test_name ?? '');
               break;
             }
             case 2: {
-              const msg = { messageType: this._messageType! } as Partial<ConformanceRequest>;
+              const msg = { messageType: this._messageType } as Partial<ConformanceRequest>;
               enc.writeString(2, msg.messageType ?? msg.message_type ?? '');
               break;
             }
             case 3: {
-              const msg = { tier: this._tier! } as Partial<ConformanceRequest>;
+              const msg = { tier: this._tier } as Partial<ConformanceRequest>;
               enc.writeInt(3, globalThis.Number(msg.tier ?? 0) | 0);
               break;
             }
             case 4: {
               const msg = {
-                requestedOutputFormat: this._requestedOutputFormat!,
+                requestedOutputFormat: this._requestedOutputFormat,
               } as Partial<ConformanceRequest>;
               enc.writeInt(
                 4,
@@ -713,7 +753,7 @@ export class OpaqueConformanceRequest {
               break;
             }
             case 5: {
-              const msg = { omnibufPayload: this._omnibufPayload! } as Partial<ConformanceRequest>;
+              const msg = { omnibufPayload: this._omnibufPayload } as Partial<ConformanceRequest>;
               enc.writeBytes(
                 5,
                 msg.omnibufPayload ?? msg.omnibuf_payload ?? new globalThis.Uint8Array(0),
@@ -721,30 +761,27 @@ export class OpaqueConformanceRequest {
               break;
             }
             case 6: {
-              const msg = { jsonPayload: this._jsonPayload! } as Partial<ConformanceRequest>;
+              const msg = { jsonPayload: this._jsonPayload } as Partial<ConformanceRequest>;
               enc.writeString(6, msg.jsonPayload ?? msg.json_payload ?? '');
               break;
             }
             case 7: {
-              const msg = { selfDescribing: this._selfDescribing! } as Partial<ConformanceRequest>;
-              enc.writeBool(7, globalThis.Boolean(msg.selfDescribing ?? msg.self_describing));
+              const msg = { selfDescribing: this._selfDescribing } as Partial<ConformanceRequest>;
+              enc.writeBool(7, !!(msg.selfDescribing ?? msg.self_describing));
               break;
             }
             case 8: {
               const msg = {
-                testOpaqueSplice: this._testOpaqueSplice!,
+                testOpaqueSplice: this._testOpaqueSplice,
               } as Partial<ConformanceRequest>;
-              enc.writeBool(8, globalThis.Boolean(msg.testOpaqueSplice ?? msg.test_opaque_splice));
+              enc.writeBool(8, !!(msg.testOpaqueSplice ?? msg.test_opaque_splice));
               break;
             }
             case 9: {
               const msg = {
-                testOpaqueSpliceShrink: this._testOpaqueSpliceShrink!,
+                testOpaqueSpliceShrink: this._testOpaqueSpliceShrink,
               } as Partial<ConformanceRequest>;
-              enc.writeBool(
-                9,
-                globalThis.Boolean(msg.testOpaqueSpliceShrink ?? msg.test_opaque_splice_shrink),
-              );
+              enc.writeBool(9, !!(msg.testOpaqueSpliceShrink ?? msg.test_opaque_splice_shrink));
               break;
             }
           }
@@ -871,7 +908,14 @@ export function createConformanceResponse(
   return ConformanceResponseSchema.create(init);
 }
 
-export function minBytesConformanceResponse(msg: Partial<ConformanceResponse>): number {
+export function minBytesConformanceResponse(
+  msg: Partial<ConformanceResponse>,
+  depth = 0,
+  visiting?: globalThis.Set<object>,
+): number {
+  if (depth > $ob.MaxNestingDepth || (visiting !== undefined && visiting.has(msg))) {
+    throw new globalThis.Error('omnibuf: cyclic message reference or nesting depth limit exceeded');
+  }
   let sz = 12;
   {
     const s = msg.parseError ?? msg.parse_error;
@@ -904,7 +948,14 @@ export function encodeConformanceResponse(
   enc: $ob.Encoder,
   msg: Partial<ConformanceResponse>,
   options?: $ob.MarshalOptions,
+  depth = 0,
+  visiting?: globalThis.Set<object>,
 ): void {
+  if (depth > $ob.MaxNestingDepth) {
+    throw new globalThis.Error(
+      `omnibuf: encoding nesting depth ${depth} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+    );
+  }
   enc.writeString(1, msg.parseError ?? msg.parse_error ?? '');
   enc.writeString(2, msg.serializeError ?? msg.serialize_error ?? '');
   enc.writeString(3, msg.runtimeError ?? msg.runtime_error ?? '');
@@ -945,15 +996,28 @@ export function decodeConformanceResponse(
   options?: $ob.BinaryReadOptions,
   startPos = 0,
   endPos = buf.length,
+  dv?: globalThis.DataView,
+  budget?: $ob.DecodeBudget,
 ): ConformanceResponse {
-  const maxDepth = options?.recursionLimit ?? $ob.MaxNestingDepth;
+  const maxDepth = $ob.validateRecursionLimit(options?.recursionLimit);
+  if (depth === 0) {
+    const maxMsgBytes = $ob.validateMaxMessageBytes(options?.maxMessageBytes);
+    if (endPos - startPos > maxMsgBytes) {
+      throw new globalThis.Error(
+        `omnibuf: message size ${endPos - startPos} exceeds maxMessageBytes (${maxMsgBytes})`,
+      );
+    }
+  }
   const readUnknown = options?.readUnknownFields ?? true;
   if (depth > maxDepth) {
     throw new globalThis.Error(
       `omnibuf: nesting depth ${depth} exceeds MaxNestingDepth (${maxDepth})`,
     );
   }
+  const activeBudget = budget ?? $ob.createDecodeBudget(options);
+  activeBudget.consume(1, 64);
   const out: ConformanceResponse = target ?? new ConformanceResponseMsg();
+  let unknownFields: $ob.UnknownField[] | null = null;
   if (target !== undefined) {
     if (!(out instanceof ConformanceResponseMsg)) {
       globalThis.Object.setPrototypeOf(out, ConformanceResponseMsg.prototype);
@@ -967,13 +1031,10 @@ export function decodeConformanceResponse(
       globalThis.Object.assign(out, new ConformanceResponseMsg());
       if (globalThis.Object.hasOwn(out, '$unknown')) delete (out as any).$unknown;
     }
+    if (globalThis.Array.isArray((out as any).$unknown)) unknownFields = (out as any).$unknown;
   }
   const n = endPos;
   let pos = startPos;
-  let unknownFields: $ob.UnknownField[] | null =
-    target !== undefined && globalThis.Array.isArray((out as any).$unknown)
-      ? (out as any).$unknown
-      : null;
   while (pos < n) {
     let tag = 0;
     const b0 = buf[pos]!;
@@ -992,6 +1053,7 @@ export function decodeConformanceResponse(
     }
     switch (tag) {
       case 12: {
+        activeBudget.consume(1);
         const nextPos = $ob.validateField0At(buf, pos, 12, depth, maxDepth, n);
         if (nextPos < 0) throw new globalThis.Error('omnibuf: invalid Field #0');
         pos = nextPos;
@@ -1004,10 +1066,12 @@ export function decodeConformanceResponse(
           const sLen = sb >>> 1;
           pos += 1;
           if (pos + sLen > n) throw new globalThis.Error('omnibuf: truncated string');
+          activeBudget.consumeBytes(sLen);
           out.parseError = $ob.decodeUTF8Len(buf, pos, sLen);
           pos += sLen;
         } else {
           const [s, nextPos] = $ob.readLenSlice(buf, pos, 0, n);
+          activeBudget.consumeBytes(s.length);
           out.parseError = $ob.decodeUTF8(s);
           pos = nextPos;
         }
@@ -1020,10 +1084,12 @@ export function decodeConformanceResponse(
           const sLen = sb >>> 1;
           pos += 1;
           if (pos + sLen > n) throw new globalThis.Error('omnibuf: truncated string');
+          activeBudget.consumeBytes(sLen);
           out.serializeError = $ob.decodeUTF8Len(buf, pos, sLen);
           pos += sLen;
         } else {
           const [s, nextPos] = $ob.readLenSlice(buf, pos, 0, n);
+          activeBudget.consumeBytes(s.length);
           out.serializeError = $ob.decodeUTF8(s);
           pos = nextPos;
         }
@@ -1036,10 +1102,12 @@ export function decodeConformanceResponse(
           const sLen = sb >>> 1;
           pos += 1;
           if (pos + sLen > n) throw new globalThis.Error('omnibuf: truncated string');
+          activeBudget.consumeBytes(sLen);
           out.runtimeError = $ob.decodeUTF8Len(buf, pos, sLen);
           pos += sLen;
         } else {
           const [s, nextPos] = $ob.readLenSlice(buf, pos, 0, n);
+          activeBudget.consumeBytes(s.length);
           out.runtimeError = $ob.decodeUTF8(s);
           pos = nextPos;
         }
@@ -1052,10 +1120,12 @@ export function decodeConformanceResponse(
           const sLen = sb >>> 1;
           pos += 1;
           if (pos + sLen > n) throw new globalThis.Error('omnibuf: truncated string');
+          activeBudget.consumeBytes(sLen);
           out.skipped = $ob.decodeUTF8Len(buf, pos, sLen);
           pos += sLen;
         } else {
           const [s, nextPos] = $ob.readLenSlice(buf, pos, 0, n);
+          activeBudget.consumeBytes(s.length);
           out.skipped = $ob.decodeUTF8(s);
           pos = nextPos;
         }
@@ -1063,6 +1133,7 @@ export function decodeConformanceResponse(
       }
       case 91: {
         const [b, nextPos] = $ob.readLenSlice(buf, pos, 0, n);
+        activeBudget.consumeBytes(b.length);
         out.omnibufPayload = options?.zeroCopy ? b : b.slice();
         pos = nextPos;
         break;
@@ -1074,10 +1145,12 @@ export function decodeConformanceResponse(
           const sLen = sb >>> 1;
           pos += 1;
           if (pos + sLen > n) throw new globalThis.Error('omnibuf: truncated string');
+          activeBudget.consumeBytes(sLen);
           out.jsonPayload = $ob.decodeUTF8Len(buf, pos, sLen);
           pos += sLen;
         } else {
           const [s, nextPos] = $ob.readLenSlice(buf, pos, 0, n);
+          activeBudget.consumeBytes(s.length);
           out.jsonPayload = $ob.decodeUTF8(s);
           pos = nextPos;
         }
@@ -1094,8 +1167,10 @@ export function decodeConformanceResponse(
           wt,
           depth,
           maxDepth,
+          activeBudget,
         );
         if (readUnknown) {
+          activeBudget.consume(1, 32 + (pos - valStart));
           if (!unknownFields) unknownFields = [];
           unknownFields.push({
             no: fieldNum,
@@ -1298,6 +1373,12 @@ export class OpaqueConformanceResponse {
     this._dirtyMask |= 1 << 6;
   }
 
+  /** @internal */
+  _isDirty(): boolean {
+    if (this._dirtyMask !== 0) return true;
+    return false;
+  }
+
   marshal(options?: $ob.MarshalOptions): globalThis.Uint8Array {
     let outBuf: globalThis.Uint8Array;
     if (this._dirtyMask !== 0) {
@@ -1308,27 +1389,27 @@ export class OpaqueConformanceResponse {
         (enc, fnum) => {
           switch (fnum) {
             case 1: {
-              const msg = { parseError: this._parseError! } as Partial<ConformanceResponse>;
+              const msg = { parseError: this._parseError } as Partial<ConformanceResponse>;
               enc.writeString(1, msg.parseError ?? msg.parse_error ?? '');
               break;
             }
             case 2: {
-              const msg = { serializeError: this._serializeError! } as Partial<ConformanceResponse>;
+              const msg = { serializeError: this._serializeError } as Partial<ConformanceResponse>;
               enc.writeString(2, msg.serializeError ?? msg.serialize_error ?? '');
               break;
             }
             case 3: {
-              const msg = { runtimeError: this._runtimeError! } as Partial<ConformanceResponse>;
+              const msg = { runtimeError: this._runtimeError } as Partial<ConformanceResponse>;
               enc.writeString(3, msg.runtimeError ?? msg.runtime_error ?? '');
               break;
             }
             case 4: {
-              const msg = { skipped: this._skipped! } as Partial<ConformanceResponse>;
+              const msg = { skipped: this._skipped } as Partial<ConformanceResponse>;
               enc.writeString(4, msg.skipped ?? '');
               break;
             }
             case 5: {
-              const msg = { omnibufPayload: this._omnibufPayload! } as Partial<ConformanceResponse>;
+              const msg = { omnibufPayload: this._omnibufPayload } as Partial<ConformanceResponse>;
               enc.writeBytes(
                 5,
                 msg.omnibufPayload ?? msg.omnibuf_payload ?? new globalThis.Uint8Array(0),
@@ -1336,7 +1417,7 @@ export class OpaqueConformanceResponse {
               break;
             }
             case 6: {
-              const msg = { jsonPayload: this._jsonPayload! } as Partial<ConformanceResponse>;
+              const msg = { jsonPayload: this._jsonPayload } as Partial<ConformanceResponse>;
               enc.writeString(6, msg.jsonPayload ?? msg.json_payload ?? '');
               break;
             }
@@ -1423,8 +1504,15 @@ export function createAllTypesSubMsg(
   return AllTypesSubMsgSchema.create(init);
 }
 
-export function minBytesAllTypesSubMsg(msg: Partial<AllTypesSubMsg>): number {
-  let sz = 8;
+export function minBytesAllTypesSubMsg(
+  msg: Partial<AllTypesSubMsg>,
+  depth = 0,
+  visiting?: globalThis.Set<object>,
+): number {
+  if (depth > $ob.MaxNestingDepth || (visiting !== undefined && visiting.has(msg))) {
+    throw new globalThis.Error('omnibuf: cyclic message reference or nesting depth limit exceeded');
+  }
+  let sz = 7;
   {
     const s = msg.label;
     if (typeof s === 'string') sz += s.length;
@@ -1436,10 +1524,17 @@ export function encodeAllTypesSubMsg(
   enc: $ob.Encoder,
   msg: Partial<AllTypesSubMsg>,
   options?: $ob.MarshalOptions,
+  depth = 0,
+  visiting?: globalThis.Set<object>,
 ): void {
+  if (depth > $ob.MaxNestingDepth) {
+    throw new globalThis.Error(
+      `omnibuf: encoding nesting depth ${depth} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+    );
+  }
   enc.writeUint(1, globalThis.Number(msg.id ?? 0) >>> 0);
   enc.writeString(2, msg.label ?? '');
-  enc.writeBool(3, globalThis.Boolean(msg.flag));
+  enc.writeBool(3, !!msg.flag);
   enc.writeInt(4, msg.score ?? 0);
   if (options?.writeUnknownFields && globalThis.Array.isArray((msg as any).$unknown)) {
     for (const uf of (msg as any).$unknown as $ob.UnknownField[]) {
@@ -1475,15 +1570,28 @@ export function decodeAllTypesSubMsg(
   options?: $ob.BinaryReadOptions,
   startPos = 0,
   endPos = buf.length,
+  dv?: globalThis.DataView,
+  budget?: $ob.DecodeBudget,
 ): AllTypesSubMsg {
-  const maxDepth = options?.recursionLimit ?? $ob.MaxNestingDepth;
+  const maxDepth = $ob.validateRecursionLimit(options?.recursionLimit);
+  if (depth === 0) {
+    const maxMsgBytes = $ob.validateMaxMessageBytes(options?.maxMessageBytes);
+    if (endPos - startPos > maxMsgBytes) {
+      throw new globalThis.Error(
+        `omnibuf: message size ${endPos - startPos} exceeds maxMessageBytes (${maxMsgBytes})`,
+      );
+    }
+  }
   const readUnknown = options?.readUnknownFields ?? true;
   if (depth > maxDepth) {
     throw new globalThis.Error(
       `omnibuf: nesting depth ${depth} exceeds MaxNestingDepth (${maxDepth})`,
     );
   }
+  const activeBudget = budget ?? $ob.createDecodeBudget(options);
+  activeBudget.consume(1, 64);
   const out: AllTypesSubMsg = target ?? new AllTypesSubMsgMsg();
+  let unknownFields: $ob.UnknownField[] | null = null;
   if (target !== undefined) {
     if (!(out instanceof AllTypesSubMsgMsg)) {
       globalThis.Object.setPrototypeOf(out, AllTypesSubMsgMsg.prototype);
@@ -1492,13 +1600,10 @@ export function decodeAllTypesSubMsg(
       globalThis.Object.assign(out, new AllTypesSubMsgMsg());
       if (globalThis.Object.hasOwn(out, '$unknown')) delete (out as any).$unknown;
     }
+    if (globalThis.Array.isArray((out as any).$unknown)) unknownFields = (out as any).$unknown;
   }
   const n = endPos;
   let pos = startPos;
-  let unknownFields: $ob.UnknownField[] | null =
-    target !== undefined && globalThis.Array.isArray((out as any).$unknown)
-      ? (out as any).$unknown
-      : null;
   while (pos < n) {
     let tag = 0;
     const b0 = buf[pos]!;
@@ -1517,6 +1622,7 @@ export function decodeAllTypesSubMsg(
     }
     switch (tag) {
       case 12: {
+        activeBudget.consume(1);
         const nextPos = $ob.validateField0At(buf, pos, 12, depth, maxDepth, n);
         if (nextPos < 0) throw new globalThis.Error('omnibuf: invalid Field #0');
         pos = nextPos;
@@ -1559,10 +1665,12 @@ export function decodeAllTypesSubMsg(
           const sLen = sb >>> 1;
           pos += 1;
           if (pos + sLen > n) throw new globalThis.Error('omnibuf: truncated string');
+          activeBudget.consumeBytes(sLen);
           out.label = $ob.decodeUTF8Len(buf, pos, sLen);
           pos += sLen;
         } else {
           const [s, nextPos] = $ob.readLenSlice(buf, pos, 0, n);
+          activeBudget.consumeBytes(s.length);
           out.label = $ob.decodeUTF8(s);
           pos = nextPos;
         }
@@ -1577,10 +1685,49 @@ export function decodeAllTypesSubMsg(
         break;
       }
       case 65: {
-        const [v, vn] = $ob.decodeVarintBigInt(buf, pos, n);
-        if (vn === 0) throw new globalThis.Error('omnibuf: truncated int64');
-        out.score = $ob.decodeZigZagAuto(v);
-        pos += vn;
+        if (pos >= n) throw new globalThis.Error('omnibuf: truncated int64');
+        const vb = buf[pos]!;
+        let i64Val: number | bigint;
+        if ((vb & 1) !== 0) {
+          const u = vb >>> 1;
+          i64Val = (u >>> 1) ^ -(u & 1);
+          pos += 1;
+        } else if ((vb & 2) !== 0) {
+          if (pos + 2 > n) throw new globalThis.Error('omnibuf: truncated int64');
+          const u = (vb | (buf[pos + 1]! << 8)) >>> 2;
+          i64Val = (u >>> 1) ^ -(u & 1);
+          pos += 2;
+        } else if ((vb & 4) !== 0) {
+          if (pos + 4 > n) throw new globalThis.Error('omnibuf: truncated int64');
+          const u =
+            ((vb | (buf[pos + 1]! << 8) | (buf[pos + 2]! << 16) | (buf[pos + 3]! << 24)) >>> 3) >>>
+            0;
+          i64Val = (u >>> 1) ^ -(u & 1);
+          pos += 4;
+        } else {
+          if (vb !== 0 || pos + 9 > n) throw new globalThis.Error('omnibuf: truncated int64');
+          const lo =
+            (buf[pos + 1]! |
+              (buf[pos + 2]! << 8) |
+              (buf[pos + 3]! << 16) |
+              (buf[pos + 4]! << 24)) >>>
+            0;
+          const hi =
+            (buf[pos + 5]! |
+              (buf[pos + 6]! << 8) |
+              (buf[pos + 7]! << 16) |
+              (buf[pos + 8]! << 24)) >>>
+            0;
+          if (hi < 0x3fffff || (hi === 0x3fffff && lo !== 0xffffffff)) {
+            const half = hi * 2147483648 + (lo >>> 1);
+            i64Val = (lo & 1) === 0 ? half : -(half + 1);
+          } else {
+            const u64 = (globalThis.BigInt(hi) << 32n) | globalThis.BigInt(lo);
+            i64Val = globalThis.BigInt.asIntN(64, (u64 >> 1n) ^ -(u64 & 1n));
+          }
+          pos += 9;
+        }
+        out.score = i64Val;
         break;
       }
       default: {
@@ -1594,8 +1741,10 @@ export function decodeAllTypesSubMsg(
           wt,
           depth,
           maxDepth,
+          activeBudget,
         );
         if (readUnknown) {
+          activeBudget.consume(1, 32 + (pos - valStart));
           if (!unknownFields) unknownFields = [];
           unknownFields.push({
             no: fieldNum,
@@ -1734,6 +1883,12 @@ export class OpaqueAllTypesSubMsg {
     this._dirtyMask |= 1 << 4;
   }
 
+  /** @internal */
+  _isDirty(): boolean {
+    if (this._dirtyMask !== 0) return true;
+    return false;
+  }
+
   marshal(options?: $ob.MarshalOptions): globalThis.Uint8Array {
     let outBuf: globalThis.Uint8Array;
     if (this._dirtyMask !== 0) {
@@ -1744,22 +1899,22 @@ export class OpaqueAllTypesSubMsg {
         (enc, fnum) => {
           switch (fnum) {
             case 1: {
-              const msg = { id: this._id! } as Partial<AllTypesSubMsg>;
+              const msg = { id: this._id } as Partial<AllTypesSubMsg>;
               enc.writeUint(1, globalThis.Number(msg.id ?? 0) >>> 0);
               break;
             }
             case 2: {
-              const msg = { label: this._label! } as Partial<AllTypesSubMsg>;
+              const msg = { label: this._label } as Partial<AllTypesSubMsg>;
               enc.writeString(2, msg.label ?? '');
               break;
             }
             case 3: {
-              const msg = { flag: this._flag! } as Partial<AllTypesSubMsg>;
-              enc.writeBool(3, globalThis.Boolean(msg.flag));
+              const msg = { flag: this._flag } as Partial<AllTypesSubMsg>;
+              enc.writeBool(3, !!msg.flag);
               break;
             }
             case 4: {
-              const msg = { score: this._score! } as Partial<AllTypesSubMsg>;
+              const msg = { score: this._score } as Partial<AllTypesSubMsg>;
               enc.writeInt(4, msg.score ?? 0);
               break;
             }
@@ -2020,8 +2175,15 @@ export function createTestAllTypes(
   return TestAllTypesSchema.create(init);
 }
 
-export function minBytesTestAllTypes(msg: Partial<TestAllTypes>): number {
-  let sz = 34;
+export function minBytesTestAllTypes(
+  msg: Partial<TestAllTypes>,
+  depth = 0,
+  visiting?: globalThis.Set<object>,
+): number {
+  if (depth > $ob.MaxNestingDepth || (visiting !== undefined && visiting.has(msg))) {
+    throw new globalThis.Error('omnibuf: cyclic message reference or nesting depth limit exceeded');
+  }
+  let sz = 48;
   {
     const s = msg.f6String ?? msg.f6_string;
     if (typeof s === 'string') sz += s.length;
@@ -2029,6 +2191,30 @@ export function minBytesTestAllTypes(msg: Partial<TestAllTypes>): number {
   {
     const b = msg.f7Bytes ?? msg.f7_bytes;
     if (b !== null && b !== undefined) sz += b.length;
+  }
+  {
+    const m = msg.f8SubMsg ?? msg.f8_sub_msg;
+    if (m !== null && m !== undefined) sz += 2 + minBytesAllTypesSubMsg(m, depth + 1, visiting);
+  }
+  {
+    const a = msg.f9StringArr ?? msg.f9_string_arr;
+    if (a !== undefined && a !== null) {
+      for (let i = 0; i < a.length && sz <= 16383; i++) sz += 1 + a[i]!.length;
+    }
+  }
+  {
+    const a = msg.f10Uint32Arr ?? msg.f10_uint32_arr;
+    if (a !== undefined && a !== null) sz += a.length;
+  }
+  {
+    const a = msg.f11SubMsgArr ?? msg.f11_sub_msg_arr;
+    if (a !== undefined && a !== null) {
+      for (let i = 0; i < a.length && sz <= 16383; i++) {
+        const el = a[i];
+        if (el !== null && el !== undefined)
+          sz += 2 + minBytesAllTypesSubMsg(el, depth + 2, visiting);
+      }
+    }
   }
   {
     const s = msg.f20OverflowStr ?? msg.f20_overflow_str;
@@ -2041,68 +2227,110 @@ export function encodeTestAllTypes(
   enc: $ob.Encoder,
   msg: Partial<TestAllTypes>,
   options?: $ob.MarshalOptions,
+  depth = 0,
+  visiting?: globalThis.Set<object>,
 ): void {
-  enc.writeUint(1, globalThis.Number(msg.f1Uint32 ?? msg.f1_uint32 ?? 0) >>> 0);
-  enc.writeUint(2, msg.f2Uint64 ?? msg.f2_uint64 ?? 0);
-  enc.writeInt(3, globalThis.Number(msg.f3Sint32 ?? msg.f3_sint32 ?? 0) | 0);
-  enc.writeInt(4, msg.f4Sint64 ?? msg.f4_sint64 ?? 0);
-  enc.writeBool(5, globalThis.Boolean(msg.f5Bool ?? msg.f5_bool));
-  enc.writeString(6, msg.f6String ?? msg.f6_string ?? '');
-  enc.writeBytes(7, msg.f7Bytes ?? msg.f7_bytes ?? new globalThis.Uint8Array(0));
-  {
-    const subVal = msg.f8SubMsg ?? msg.f8_sub_msg;
-    if (subVal !== null && subVal !== undefined) {
-      enc.beginSubMsg(8, minBytesAllTypesSubMsg(subVal));
-      encodeAllTypesSubMsg(enc, subVal, options);
-      enc.endSubMsg();
-    }
+  if (depth > $ob.MaxNestingDepth) {
+    throw new globalThis.Error(
+      `omnibuf: encoding nesting depth ${depth} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+    );
   }
-  enc.writeStringArr(9, msg.f9StringArr ?? msg.f9_string_arr ?? []);
-  enc.writeUint32Arr(10, msg.f10Uint32Arr ?? msg.f10_uint32_arr ?? []);
-  {
-    const arr = msg.f11SubMsgArr ?? msg.f11_sub_msg_arr ?? [];
-    let arrMin = 2 + arr.length * 2;
-    if (arr.length <= 64) {
-      for (let i = 0; i < arr.length; i++) {
-        const item = arr[i];
-        if (item !== null && item !== undefined) arrMin += minBytesAllTypesSubMsg(item);
+  const __visiting = visiting ?? new globalThis.Set<object>();
+  if (__visiting.has(msg)) {
+    throw new globalThis.Error('omnibuf: cyclic message reference detected during encoding');
+  }
+  __visiting.add(msg);
+  try {
+    enc.writeUint(1, globalThis.Number(msg.f1Uint32 ?? msg.f1_uint32 ?? 0) >>> 0);
+    enc.writeUint(2, msg.f2Uint64 ?? msg.f2_uint64 ?? 0);
+    enc.writeInt(3, globalThis.Number(msg.f3Sint32 ?? msg.f3_sint32 ?? 0) | 0);
+    enc.writeInt(4, msg.f4Sint64 ?? msg.f4_sint64 ?? 0);
+    enc.writeBool(5, !!(msg.f5Bool ?? msg.f5_bool));
+    enc.writeString(6, msg.f6String ?? msg.f6_string ?? '');
+    enc.writeBytes(7, msg.f7Bytes ?? msg.f7_bytes ?? new globalThis.Uint8Array(0));
+    {
+      const subVal = msg.f8SubMsg ?? msg.f8_sub_msg;
+      if (subVal !== null && subVal !== undefined) {
+        enc.beginSubMsg(8, minBytesAllTypesSubMsg(subVal, depth + 1, __visiting));
+        encodeAllTypesSubMsg(enc, subVal, options, depth + 1, __visiting);
+        enc.endSubMsg();
       }
     }
-    enc.beginSubMsgArr(11, arrMin);
-    for (let i = 0; i < arr.length; i++) {
-      const item = arr[i];
-      const elemMin =
-        arrMin > 16383 && item !== null && item !== undefined ? minBytesAllTypesSubMsg(item) : 0;
-      enc.beginSubMsgElem(elemMin);
-      if (item !== null && item !== undefined) encodeAllTypesSubMsg(enc, item, options);
-      enc.endSubMsgElem();
+    if (depth + 1 > $ob.MaxNestingDepth)
+      throw new globalThis.Error(
+        `omnibuf: encoding nesting depth ${depth + 1} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+      );
+    enc.writeStringArr(9, msg.f9StringArr ?? msg.f9_string_arr ?? []);
+    if (depth + 1 > $ob.MaxNestingDepth)
+      throw new globalThis.Error(
+        `omnibuf: encoding nesting depth ${depth + 1} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+      );
+    enc.writeUint32Arr(10, msg.f10Uint32Arr ?? msg.f10_uint32_arr ?? []);
+    {
+      if (depth + 1 > $ob.MaxNestingDepth)
+        throw new globalThis.Error(
+          `omnibuf: encoding nesting depth ${depth + 1} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+        );
+      const arr = msg.f11SubMsgArr ?? msg.f11_sub_msg_arr ?? [];
+      let arrMin = 6 + arr.length * 9;
+      let hasLargeElem = false;
+      if (arrMin <= 16383) {
+        arrMin = 6 + arr.length * 2;
+        for (let i = 0; i < arr.length; i++) {
+          const item = arr[i];
+          if (item !== null && item !== undefined) {
+            const em = minBytesAllTypesSubMsg(item, depth + 2, __visiting);
+            if (em > 16383) hasLargeElem = true;
+            arrMin += em;
+          }
+          if (arrMin > 16383) break;
+        }
+      }
+      enc.beginSubMsgArr(11, arrMin, arr.length);
+      for (let i = 0; i < arr.length; i++) {
+        const item = arr[i];
+        const elemMin =
+          hasLargeElem && item !== null && item !== undefined
+            ? minBytesAllTypesSubMsg(item, depth + 2, __visiting)
+            : 0;
+        enc.beginSubMsgElem(elemMin);
+        if (item !== null && item !== undefined)
+          encodeAllTypesSubMsg(enc, item, options, depth + 2, __visiting);
+        enc.endSubMsgElem();
+      }
+      enc.endSubMsgArr();
     }
-    enc.endSubMsgArr();
-  }
-  {
-    const entries = globalThis.Object.entries(msg.f12MapStrUint ?? msg.f12_map_str_uint ?? {});
-    if (options?.deterministic) entries.sort(([a], [b]) => $ob.compareUTF8Strings(a, b));
-    enc.writeTag(12, 14);
-    enc.beginContainer(3 + entries.length * 2);
-    enc.writeByte(10);
-    enc.writeByte(0);
-    enc.writeRawVarint(entries.length);
-    for (const [k, v] of entries) {
-      enc.writeRawStringPayload(k);
-      enc.writeRawVarint($ob.toBigInt64Input(v));
+    {
+      if (depth + 1 > $ob.MaxNestingDepth)
+        throw new globalThis.Error(
+          `omnibuf: encoding nesting depth ${depth + 1} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+        );
+      const entries = globalThis.Object.entries(msg.f12MapStrUint ?? msg.f12_map_str_uint ?? {});
+      if (options?.deterministic) entries.sort(([a], [b]) => $ob.compareUTF8Strings(a, b));
+      enc.writeTag(12, 14);
+      enc.beginContainer(3 + entries.length * 2);
+      enc.writeByte(10);
+      enc.writeByte(0);
+      enc.writeRawVarint(entries.length);
+      for (const [k, v] of entries) {
+        enc.writeRawStringPayload(k);
+        enc.writeRawVarint($ob.toBigInt64Input(v));
+      }
+      enc.endContainer();
     }
-    enc.endContainer();
-  }
-  enc.writeFloat32(13, msg.f13Float32 ?? msg.f13_float32 ?? 0);
-  enc.writeFloat64(14, msg.f14Float64 ?? msg.f14_float64 ?? 0);
-  enc.writeFixed32(15, globalThis.Number(msg.f15Fixed32 ?? msg.f15_fixed32 ?? 0) >>> 0);
-  enc.writeFixed64(16, msg.f16Fixed64 ?? msg.f16_fixed64 ?? 0);
-  enc.writeString(20, msg.f20OverflowStr ?? msg.f20_overflow_str ?? '');
-  if (options?.writeUnknownFields && globalThis.Array.isArray((msg as any).$unknown)) {
-    for (const uf of (msg as any).$unknown as $ob.UnknownField[]) {
-      enc.writeTag(uf.no, uf.wireType);
-      enc.writeRaw(uf.data);
+    enc.writeFloat32(13, msg.f13Float32 ?? msg.f13_float32 ?? 0);
+    enc.writeFloat64(14, msg.f14Float64 ?? msg.f14_float64 ?? 0);
+    enc.writeFixed32(15, globalThis.Number(msg.f15Fixed32 ?? msg.f15_fixed32 ?? 0) >>> 0);
+    enc.writeFixed64(16, msg.f16Fixed64 ?? msg.f16_fixed64 ?? 0);
+    enc.writeString(20, msg.f20OverflowStr ?? msg.f20_overflow_str ?? '');
+    if (options?.writeUnknownFields && globalThis.Array.isArray((msg as any).$unknown)) {
+      for (const uf of (msg as any).$unknown as $ob.UnknownField[]) {
+        enc.writeTag(uf.no, uf.wireType);
+        enc.writeRaw(uf.data);
+      }
     }
+  } finally {
+    __visiting.delete(msg);
   }
 }
 
@@ -2132,15 +2360,28 @@ export function decodeTestAllTypes(
   options?: $ob.BinaryReadOptions,
   startPos = 0,
   endPos = buf.length,
+  dv?: globalThis.DataView,
+  budget?: $ob.DecodeBudget,
 ): TestAllTypes {
-  const maxDepth = options?.recursionLimit ?? $ob.MaxNestingDepth;
+  const maxDepth = $ob.validateRecursionLimit(options?.recursionLimit);
+  if (depth === 0) {
+    const maxMsgBytes = $ob.validateMaxMessageBytes(options?.maxMessageBytes);
+    if (endPos - startPos > maxMsgBytes) {
+      throw new globalThis.Error(
+        `omnibuf: message size ${endPos - startPos} exceeds maxMessageBytes (${maxMsgBytes})`,
+      );
+    }
+  }
   const readUnknown = options?.readUnknownFields ?? true;
   if (depth > maxDepth) {
     throw new globalThis.Error(
       `omnibuf: nesting depth ${depth} exceeds MaxNestingDepth (${maxDepth})`,
     );
   }
+  const activeBudget = budget ?? $ob.createDecodeBudget(options);
+  activeBudget.consume(1, 64);
   const out: TestAllTypes = target ?? new TestAllTypesMsg();
+  let unknownFields: $ob.UnknownField[] | null = null;
   if (target !== undefined) {
     if (!(out instanceof TestAllTypesMsg)) {
       globalThis.Object.setPrototypeOf(out, TestAllTypesMsg.prototype);
@@ -2166,15 +2407,13 @@ export function decodeTestAllTypes(
       globalThis.Object.assign(out, new TestAllTypesMsg());
       if (globalThis.Object.hasOwn(out, '$unknown')) delete (out as any).$unknown;
     }
+    if (globalThis.Array.isArray((out as any).$unknown)) unknownFields = (out as any).$unknown;
   }
   const n = endPos;
   let pos = startPos;
+  let view = dv;
   const isMerge = options?.merge === true;
   let seenMask = 0;
-  let unknownFields: $ob.UnknownField[] | null =
-    target !== undefined && globalThis.Array.isArray((out as any).$unknown)
-      ? (out as any).$unknown
-      : null;
   while (pos < n) {
     let tag = 0;
     const b0 = buf[pos]!;
@@ -2193,6 +2432,7 @@ export function decodeTestAllTypes(
     }
     switch (tag) {
       case 12: {
+        activeBudget.consume(1);
         const nextPos = $ob.validateField0At(buf, pos, 12, depth, maxDepth, n);
         if (nextPos < 0) throw new globalThis.Error('omnibuf: invalid Field #0');
         pos = nextPos;
@@ -2298,10 +2538,49 @@ export function decodeTestAllTypes(
         break;
       }
       case 65: {
-        const [v, vn] = $ob.decodeVarintBigInt(buf, pos, n);
-        if (vn === 0) throw new globalThis.Error('omnibuf: truncated int64');
-        out.f4Sint64 = $ob.decodeZigZagAuto(v);
-        pos += vn;
+        if (pos >= n) throw new globalThis.Error('omnibuf: truncated int64');
+        const vb = buf[pos]!;
+        let i64Val: number | bigint;
+        if ((vb & 1) !== 0) {
+          const u = vb >>> 1;
+          i64Val = (u >>> 1) ^ -(u & 1);
+          pos += 1;
+        } else if ((vb & 2) !== 0) {
+          if (pos + 2 > n) throw new globalThis.Error('omnibuf: truncated int64');
+          const u = (vb | (buf[pos + 1]! << 8)) >>> 2;
+          i64Val = (u >>> 1) ^ -(u & 1);
+          pos += 2;
+        } else if ((vb & 4) !== 0) {
+          if (pos + 4 > n) throw new globalThis.Error('omnibuf: truncated int64');
+          const u =
+            ((vb | (buf[pos + 1]! << 8) | (buf[pos + 2]! << 16) | (buf[pos + 3]! << 24)) >>> 3) >>>
+            0;
+          i64Val = (u >>> 1) ^ -(u & 1);
+          pos += 4;
+        } else {
+          if (vb !== 0 || pos + 9 > n) throw new globalThis.Error('omnibuf: truncated int64');
+          const lo =
+            (buf[pos + 1]! |
+              (buf[pos + 2]! << 8) |
+              (buf[pos + 3]! << 16) |
+              (buf[pos + 4]! << 24)) >>>
+            0;
+          const hi =
+            (buf[pos + 5]! |
+              (buf[pos + 6]! << 8) |
+              (buf[pos + 7]! << 16) |
+              (buf[pos + 8]! << 24)) >>>
+            0;
+          if (hi < 0x3fffff || (hi === 0x3fffff && lo !== 0xffffffff)) {
+            const half = hi * 2147483648 + (lo >>> 1);
+            i64Val = (lo & 1) === 0 ? half : -(half + 1);
+          } else {
+            const u64 = (globalThis.BigInt(hi) << 32n) | globalThis.BigInt(lo);
+            i64Val = globalThis.BigInt.asIntN(64, (u64 >> 1n) ^ -(u64 & 1n));
+          }
+          pos += 9;
+        }
+        out.f4Sint64 = i64Val;
         break;
       }
       case 82: {
@@ -2319,10 +2598,12 @@ export function decodeTestAllTypes(
           const sLen = sb >>> 1;
           pos += 1;
           if (pos + sLen > n) throw new globalThis.Error('omnibuf: truncated string');
+          activeBudget.consumeBytes(sLen);
           out.f6String = $ob.decodeUTF8Len(buf, pos, sLen);
           pos += sLen;
         } else {
           const [s, nextPos] = $ob.readLenSlice(buf, pos, 0, n);
+          activeBudget.consumeBytes(s.length);
           out.f6String = $ob.decodeUTF8(s);
           pos = nextPos;
         }
@@ -2330,6 +2611,7 @@ export function decodeTestAllTypes(
       }
       case 123: {
         const [b, nextPos] = $ob.readLenSlice(buf, pos, 0, n);
+        activeBudget.consumeBytes(b.length);
         out.f7Bytes = options?.zeroCopy ? b : b.slice();
         pos = nextPos;
         break;
@@ -2356,6 +2638,10 @@ export function decodeTestAllTypes(
             doMerge ? (existing ?? undefined) : undefined,
             depth + 1,
             doMerge ? { ...options, merge: true } : options,
+            0,
+            subBytes.length,
+            undefined,
+            activeBudget,
           );
           out.f8SubMsg = decodedSub;
           pos = nextPos;
@@ -2371,6 +2657,8 @@ export function decodeTestAllTypes(
           doMerge ? { ...options, merge: true } : options,
           pos,
           pos + subLen,
+          undefined,
+          activeBudget,
         );
         out.f8SubMsg = decodedSub;
         pos += subLen;
@@ -2393,11 +2681,17 @@ export function decodeTestAllTypes(
           if (pos + 2 > n) throw new globalThis.Error('omnibuf: invalid string array');
           bodyLen = (lb | (buf[pos + 1]! << 8)) >>> 2;
           pos += 2;
+        } else if ((lb & 4) !== 0) {
+          if (pos + 4 > n) throw new globalThis.Error('omnibuf: invalid string array');
+          bodyLen =
+            ((lb | (buf[pos + 1]! << 8) | (buf[pos + 2]! << 16) | (buf[pos + 3]! << 24)) >>> 3) >>>
+            0;
+          pos += 4;
         } else {
           const [body, nextPos] = $ob.readLenSlice(buf, pos, 2, n);
           const prev =
             alreadySeen && globalThis.Array.isArray(out.f9StringArr) ? out.f9StringArr : [];
-          const [arr, ok] = $ob.appendStringArrBody(prev, body);
+          const [arr, ok] = $ob.appendStringArrBody(prev, body, activeBudget);
           if (!ok) throw new globalThis.Error('omnibuf: invalid string array');
           out.f9StringArr = arr;
           pos = nextPos;
@@ -2405,56 +2699,71 @@ export function decodeTestAllTypes(
         }
         const bodyEnd = pos + bodyLen;
         if (bodyLen < 2 || bodyEnd > n) throw new globalThis.Error('omnibuf: invalid string array');
-        if (buf[pos]! === 10 && (buf[pos + 1]! & 1) !== 0) {
-          const count = buf[pos + 1]! >>> 1;
-          let p = pos + 2;
-          if (count > bodyEnd - p) throw new globalThis.Error('omnibuf: invalid string array');
-          let dst: string[];
-          let baseIdx = 0;
-          if (!alreadySeen) {
-            dst = new globalThis.Array<string>(count);
-            out.f9StringArr = dst;
-          } else {
-            dst = out.f9StringArr;
-            if (!globalThis.Array.isArray(dst)) {
+        if (buf[pos]! === 10) {
+          let count = -1;
+          let p = pos + 1;
+          const cb = buf[p]!;
+          if ((cb & 1) !== 0) {
+            count = cb >>> 1;
+            p += 1;
+          } else if ((cb & 2) !== 0) {
+            if (p + 2 > bodyEnd) throw new globalThis.Error('omnibuf: invalid string array');
+            count = (cb | (buf[p + 1]! << 8)) >>> 2;
+            p += 2;
+          }
+          if (count >= 0) {
+            if (count > bodyEnd - p) throw new globalThis.Error('omnibuf: invalid string array');
+            activeBudget.consume(count, 8);
+            let dst: string[];
+            let baseIdx = 0;
+            if (!alreadySeen) {
               dst = new globalThis.Array<string>(count);
               out.f9StringArr = dst;
             } else {
-              baseIdx = dst.length;
-              dst.length = baseIdx + count;
-            }
-          }
-          try {
-            for (let i = 0; i < count; i++) {
-              if (p >= bodyEnd) throw new globalThis.Error('omnibuf: invalid string array');
-              const sb = buf[p]!;
-              if ((sb & 1) !== 0) {
-                const sLen = sb >>> 1;
-                p += 1;
-                if (p + sLen > bodyEnd) throw new globalThis.Error('omnibuf: invalid string array');
-                dst[baseIdx + i] = $ob.decodeUTF8Len(buf, p, sLen);
-                p += sLen;
+              dst = out.f9StringArr;
+              if (!globalThis.Array.isArray(dst)) {
+                dst = new globalThis.Array<string>(count);
+                out.f9StringArr = dst;
               } else {
-                const [sLen, sn] = $ob.decodeVarintBigInt(buf, p, bodyEnd);
-                if (sn === 0 || sLen > globalThis.BigInt(bodyEnd - (p + sn)))
-                  throw new globalThis.Error('omnibuf: invalid string array');
-                p += sn;
-                const sLenNum = globalThis.Number(sLen);
-                dst[baseIdx + i] = $ob.decodeUTF8(buf, p, p + sLenNum);
-                p += sLenNum;
+                baseIdx = dst.length;
+                dst.length = baseIdx + count;
               }
             }
-            if (p !== bodyEnd) throw new globalThis.Error('omnibuf: invalid string array');
-          } catch (err) {
-            if (alreadySeen) dst.length = baseIdx;
-            throw err;
+            try {
+              for (let i = 0; i < count; i++) {
+                if (p >= bodyEnd) throw new globalThis.Error('omnibuf: invalid string array');
+                const sb = buf[p]!;
+                if ((sb & 1) !== 0) {
+                  const sLen = sb >>> 1;
+                  p += 1;
+                  if (p + sLen > bodyEnd)
+                    throw new globalThis.Error('omnibuf: invalid string array');
+                  activeBudget.consumeBytes(sLen);
+                  dst[baseIdx + i] = $ob.decodeUTF8Len(buf, p, sLen);
+                  p += sLen;
+                } else {
+                  const [sLen, sn] = $ob.decodeVarintBigInt(buf, p, bodyEnd);
+                  if (sn === 0 || sLen > globalThis.BigInt(bodyEnd - (p + sn)))
+                    throw new globalThis.Error('omnibuf: invalid string array');
+                  p += sn;
+                  const sLenNum = globalThis.Number(sLen);
+                  activeBudget.consumeBytes(sLenNum);
+                  dst[baseIdx + i] = $ob.decodeUTF8(buf, p, p + sLenNum);
+                  p += sLenNum;
+                }
+              }
+              if (p !== bodyEnd) throw new globalThis.Error('omnibuf: invalid string array');
+            } catch (err) {
+              if (alreadySeen) dst.length = baseIdx;
+              throw err;
+            }
+            pos = bodyEnd;
+            break;
           }
-          pos = bodyEnd;
-          break;
         }
         const prev =
           alreadySeen && globalThis.Array.isArray(out.f9StringArr) ? out.f9StringArr : [];
-        const [arr, ok] = $ob.appendStringArrBody(prev, buf.subarray(pos, bodyEnd));
+        const [arr, ok] = $ob.appendStringArrBody(prev, buf.subarray(pos, bodyEnd), activeBudget);
         if (!ok) throw new globalThis.Error('omnibuf: invalid string array');
         out.f9StringArr = arr;
         pos = bodyEnd;
@@ -2481,7 +2790,7 @@ export function decodeTestAllTypes(
           const [body, nextPos] = $ob.readLenSlice(buf, pos, 2, n);
           const prev =
             alreadySeen && globalThis.Array.isArray(out.f10Uint32Arr) ? out.f10Uint32Arr : [];
-          const [arr, ok] = $ob.appendUint32ArrBody(prev, body);
+          const [arr, ok] = $ob.appendUint32ArrBody(prev, body, activeBudget);
           if (!ok) throw new globalThis.Error('omnibuf: invalid uint32 array');
           out.f10Uint32Arr = arr as any;
           pos = nextPos;
@@ -2493,6 +2802,7 @@ export function decodeTestAllTypes(
           const count = buf[pos + 1]! >>> 1;
           let p = pos + 2;
           if (count > bodyEnd - p) throw new globalThis.Error('omnibuf: invalid uint32 array');
+          activeBudget.consume(count, 8);
           let dst: number[];
           let baseIdx = 0;
           if (!alreadySeen) {
@@ -2544,7 +2854,7 @@ export function decodeTestAllTypes(
         }
         const prev =
           alreadySeen && globalThis.Array.isArray(out.f10Uint32Arr) ? out.f10Uint32Arr : [];
-        const [arr, ok] = $ob.appendUint32ArrBody(prev, buf.subarray(pos, bodyEnd));
+        const [arr, ok] = $ob.appendUint32ArrBody(prev, buf.subarray(pos, bodyEnd), activeBudget);
         if (!ok) throw new globalThis.Error('omnibuf: invalid uint32 array');
         out.f10Uint32Arr = arr as any;
         pos = bodyEnd;
@@ -2567,10 +2877,17 @@ export function decodeTestAllTypes(
           if (pos + 2 > n) throw new globalThis.Error('omnibuf: corrupt submsg array');
           arrLen = (lb | (buf[pos + 1]! << 8)) >>> 2;
           pos += 2;
+        } else if ((lb & 4) !== 0) {
+          if (pos + 4 > n) throw new globalThis.Error('omnibuf: corrupt submsg array');
+          arrLen =
+            ((lb | (buf[pos + 1]! << 8) | (buf[pos + 2]! << 16) | (buf[pos + 3]! << 24)) >>> 3) >>>
+            0;
+          pos += 4;
         } else {
           const [arrPayload, nextPos] = $ob.readLenSlice(buf, pos, 2, n);
           const [elemCount, ok] = $ob.countSubMsgArrElems(arrPayload);
           if (!ok) throw new globalThis.Error('omnibuf: corrupt submsg array');
+          activeBudget.consume(elemCount, 8);
           const elems =
             alreadySeen && globalThis.Array.isArray(out.f11SubMsgArr) ? out.f11SubMsgArr : [];
           let [, , p] = $ob.parseArrayHeader(arrPayload);
@@ -2579,7 +2896,16 @@ export function decodeTestAllTypes(
             p += en;
             const elNum = globalThis.Number(el);
             elems.push(
-              decodeAllTypesSubMsg(arrPayload, undefined, depth + 2, options, p, p + elNum),
+              decodeAllTypesSubMsg(
+                arrPayload,
+                undefined,
+                depth + 2,
+                options,
+                p,
+                p + elNum,
+                undefined,
+                activeBudget,
+              ),
             );
             p += elNum;
           }
@@ -2589,66 +2915,94 @@ export function decodeTestAllTypes(
         }
         const arrEnd = pos + arrLen;
         if (arrLen < 2 || arrEnd > n) throw new globalThis.Error('omnibuf: corrupt submsg array');
-        if (buf[pos]! === 12 && (buf[pos + 1]! & 1) !== 0) {
-          const elemCount = buf[pos + 1]! >>> 1;
-          let p = pos + 2;
-          if (elemCount > arrEnd - p) throw new globalThis.Error('omnibuf: corrupt submsg array');
-          let elems: AllTypesSubMsg[];
-          let baseIdx = 0;
-          if (!alreadySeen) {
-            elems = new globalThis.Array<AllTypesSubMsg>(elemCount);
-            out.f11SubMsgArr = elems;
-          } else {
-            elems = out.f11SubMsgArr;
-            if (!globalThis.Array.isArray(elems)) {
+        if (buf[pos]! === 12) {
+          let elemCount = -1;
+          let p = pos + 1;
+          const cb = buf[p]!;
+          if ((cb & 1) !== 0) {
+            elemCount = cb >>> 1;
+            p += 1;
+          } else if ((cb & 2) !== 0) {
+            if (p + 2 > arrEnd) throw new globalThis.Error('omnibuf: corrupt submsg array');
+            elemCount = (cb | (buf[p + 1]! << 8)) >>> 2;
+            p += 2;
+          } else if ((cb & 4) !== 0) {
+            if (p + 4 > arrEnd) throw new globalThis.Error('omnibuf: corrupt submsg array');
+            elemCount =
+              ((cb | (buf[p + 1]! << 8) | (buf[p + 2]! << 16) | (buf[p + 3]! << 24)) >>> 3) >>> 0;
+            p += 4;
+          }
+          if (elemCount >= 0) {
+            if (elemCount === 0 ? p !== arrEnd : elemCount > arrEnd - p)
+              throw new globalThis.Error('omnibuf: corrupt submsg array');
+            activeBudget.consume(elemCount, 8);
+            let elems: AllTypesSubMsg[];
+            let baseIdx = 0;
+            if (!alreadySeen) {
               elems = new globalThis.Array<AllTypesSubMsg>(elemCount);
               out.f11SubMsgArr = elems;
             } else {
-              baseIdx = elems.length;
-              elems.length = baseIdx + elemCount;
-            }
-          }
-          try {
-            for (let i = 0; i < elemCount; i++) {
-              if (p >= arrEnd) throw new globalThis.Error('omnibuf: corrupt submsg array');
-              let elNum = 0;
-              const eb0 = buf[p]!;
-              if ((eb0 & 1) !== 0) {
-                elNum = eb0 >>> 1;
-                p += 1;
-              } else if ((eb0 & 2) !== 0) {
-                if (p + 2 > arrEnd) throw new globalThis.Error('omnibuf: corrupt submsg array');
-                elNum = (eb0 | (buf[p + 1]! << 8)) >>> 2;
-                p += 2;
+              elems = out.f11SubMsgArr;
+              if (!globalThis.Array.isArray(elems)) {
+                elems = new globalThis.Array<AllTypesSubMsg>(elemCount);
+                out.f11SubMsgArr = elems;
               } else {
-                const [el, en] = $ob.decodeVarintBigInt(buf, p, arrEnd);
-                if (en === 0 || el > globalThis.BigInt(arrEnd - (p + en)))
-                  throw new globalThis.Error('omnibuf: corrupt submsg array');
-                p += en;
-                elNum = globalThis.Number(el);
+                baseIdx = elems.length;
+                elems.length = baseIdx + elemCount;
               }
-              if (p + elNum > arrEnd) throw new globalThis.Error('omnibuf: corrupt submsg array');
-              elems[baseIdx + i] = decodeAllTypesSubMsg(
-                buf,
-                undefined,
-                depth + 2,
-                options,
-                p,
-                p + elNum,
-              );
-              p += elNum;
             }
-            if (p !== arrEnd) throw new globalThis.Error('omnibuf: corrupt submsg array');
-          } catch (err) {
-            if (alreadySeen) elems.length = baseIdx;
-            throw err;
+            try {
+              for (let i = 0; i < elemCount; i++) {
+                if (p >= arrEnd) throw new globalThis.Error('omnibuf: corrupt submsg array');
+                let elNum = 0;
+                const eb0 = buf[p]!;
+                if ((eb0 & 1) !== 0) {
+                  elNum = eb0 >>> 1;
+                  p += 1;
+                } else if ((eb0 & 2) !== 0) {
+                  if (p + 2 > arrEnd) throw new globalThis.Error('omnibuf: corrupt submsg array');
+                  elNum = (eb0 | (buf[p + 1]! << 8)) >>> 2;
+                  p += 2;
+                } else if ((eb0 & 4) !== 0) {
+                  if (p + 4 > arrEnd) throw new globalThis.Error('omnibuf: corrupt submsg array');
+                  elNum =
+                    ((eb0 | (buf[p + 1]! << 8) | (buf[p + 2]! << 16) | (buf[p + 3]! << 24)) >>>
+                      3) >>>
+                    0;
+                  p += 4;
+                } else {
+                  const [el, en] = $ob.decodeVarintBigInt(buf, p, arrEnd);
+                  if (en === 0 || el > globalThis.BigInt(arrEnd - (p + en)))
+                    throw new globalThis.Error('omnibuf: corrupt submsg array');
+                  p += en;
+                  elNum = globalThis.Number(el);
+                }
+                if (p + elNum > arrEnd) throw new globalThis.Error('omnibuf: corrupt submsg array');
+                elems[baseIdx + i] = decodeAllTypesSubMsg(
+                  buf,
+                  undefined,
+                  depth + 2,
+                  options,
+                  p,
+                  p + elNum,
+                  undefined,
+                  activeBudget,
+                );
+                p += elNum;
+              }
+              if (p !== arrEnd) throw new globalThis.Error('omnibuf: corrupt submsg array');
+            } catch (err) {
+              if (alreadySeen) elems.length = baseIdx;
+              throw err;
+            }
+            pos = arrEnd;
+            break;
           }
-          pos = arrEnd;
-          break;
         }
         const arrPayload = buf.subarray(pos, arrEnd);
         const [elemCount, ok] = $ob.countSubMsgArrElems(arrPayload);
         if (!ok) throw new globalThis.Error('omnibuf: corrupt submsg array');
+        activeBudget.consume(elemCount, 8);
         const elems =
           alreadySeen && globalThis.Array.isArray(out.f11SubMsgArr) ? out.f11SubMsgArr : [];
         let [, , p] = $ob.parseArrayHeader(arrPayload);
@@ -2656,7 +3010,18 @@ export function decodeTestAllTypes(
           const [el, en] = $ob.decodeVarintBigInt(arrPayload, p);
           p += en;
           const elNum = globalThis.Number(el);
-          elems.push(decodeAllTypesSubMsg(arrPayload, undefined, depth + 2, options, p, p + elNum));
+          elems.push(
+            decodeAllTypesSubMsg(
+              arrPayload,
+              undefined,
+              depth + 2,
+              options,
+              p,
+              p + elNum,
+              undefined,
+              activeBudget,
+            ),
+          );
           p += elNum;
         }
         out.f11SubMsgArr = elems;
@@ -2688,6 +3053,7 @@ export function decodeTestAllTypes(
             : {};
         let p = 2 + cn;
         const c = globalThis.Number(count);
+        activeBudget.consume(c, 16);
         for (let i = 0; i < c; i++) {
           let kVal: any;
           let vVal: any;
@@ -2700,10 +3066,12 @@ export function decodeTestAllTypes(
               p += 1;
               if (p + __sl > body.length)
                 throw new globalThis.Error('omnibuf: truncated map string');
+              activeBudget.consumeBytes(__sl);
               kVal = $ob.decodeUTF8(body, p, p + __sl);
               p += __sl;
             } else {
               const [__s, __np] = $ob.readLenSlice(body, p, 0);
+              activeBudget.consumeBytes(__s.length);
               kVal = $ob.decodeUTF8(__s);
               p = __np;
             }
@@ -2734,13 +3102,17 @@ export function decodeTestAllTypes(
       }
       case 216: {
         if (n - pos < 4) throw new globalThis.Error('omnibuf: truncated float32');
-        out.f13Float32 = $ob.readFloat32At(buf, pos);
+        if (view === undefined)
+          view = new globalThis.DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        out.f13Float32 = view.getFloat32(pos, true);
         pos += 4;
         break;
       }
       case 233: {
         if (n - pos < 8) throw new globalThis.Error('omnibuf: truncated float64');
-        out.f14Float64 = $ob.readFloat64At(buf, pos);
+        if (view === undefined)
+          view = new globalThis.DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        out.f14Float64 = view.getFloat64(pos, true);
         pos += 8;
         break;
       }
@@ -2754,9 +3126,15 @@ export function decodeTestAllTypes(
       }
       case 261: {
         if (n - pos < 8) throw new globalThis.Error('omnibuf: truncated fixed64');
-        let u64 = 0n;
-        for (let b = 7; b >= 0; b--) u64 = (u64 << 8n) | globalThis.BigInt(buf[pos + b]!);
-        out.f16Fixed64 = u64 <= 9007199254740991n ? globalThis.Number(u64) : u64;
+        const lo =
+          (buf[pos]! | (buf[pos + 1]! << 8) | (buf[pos + 2]! << 16) | (buf[pos + 3]! << 24)) >>> 0;
+        const hi =
+          (buf[pos + 4]! | (buf[pos + 5]! << 8) | (buf[pos + 6]! << 16) | (buf[pos + 7]! << 24)) >>>
+          0;
+        out.f16Fixed64 =
+          hi <= 0x1fffff
+            ? hi * 0x100000000 + lo
+            : (globalThis.BigInt(hi) << 32n) | globalThis.BigInt(lo);
         pos += 8;
         break;
       }
@@ -2767,10 +3145,12 @@ export function decodeTestAllTypes(
           const sLen = sb >>> 1;
           pos += 1;
           if (pos + sLen > n) throw new globalThis.Error('omnibuf: truncated string');
+          activeBudget.consumeBytes(sLen);
           out.f20OverflowStr = $ob.decodeUTF8Len(buf, pos, sLen);
           pos += sLen;
         } else {
           const [s, nextPos] = $ob.readLenSlice(buf, pos, 0, n);
+          activeBudget.consumeBytes(s.length);
           out.f20OverflowStr = $ob.decodeUTF8(s);
           pos = nextPos;
         }
@@ -2787,8 +3167,10 @@ export function decodeTestAllTypes(
           wt,
           depth,
           maxDepth,
+          activeBudget,
         );
         if (readUnknown) {
+          activeBudget.consume(1, 32 + (pos - valStart));
           if (!unknownFields) unknownFields = [];
           unknownFields.push({
             no: fieldNum,
@@ -3049,6 +3431,15 @@ export class OpaqueTestAllTypes {
         : null;
     }
     return this._f8SubMsg;
+  }
+
+  hasF8SubMsg(): boolean {
+    if ((this._dirtyMask & (1 << 8)) !== 0) {
+      return this._f8SubMsg !== undefined && this._f8SubMsg !== null;
+    }
+    const __src = this._sliceField(8);
+    if (!__src) return false;
+    return $ob.readSubMsg(__src, 8, this._depth)[1];
   }
 
   getF8SubMsgOpaque(): OpaqueAllTypesSubMsg | undefined {
@@ -3335,92 +3726,135 @@ export class OpaqueTestAllTypes {
     this._dirtyMask |= 1 << 20;
   }
 
+  /** @internal */
+  _isDirty(): boolean {
+    if (this._dirtyMask !== 0) return true;
+    if (this._opaque_f8SubMsg?._isDirty()) return true;
+    return false;
+  }
+
   marshal(options?: $ob.MarshalOptions): globalThis.Uint8Array {
+    let __dirtyNested: globalThis.Map<number, globalThis.Uint8Array> | null = null;
+    if (this._opaque_f8SubMsg?._isDirty()) {
+      if (!__dirtyNested) __dirtyNested = new globalThis.Map();
+      __dirtyNested.set(8, this._opaque_f8SubMsg.marshal());
+    }
     let outBuf: globalThis.Uint8Array;
-    if (this._dirtyMask !== 0) {
+    let __mask = this._dirtyMask;
+    if (__dirtyNested) {
+      for (const __fn of __dirtyNested.keys()) __mask |= 1 << __fn;
+    }
+    if (__mask !== 0) {
       outBuf = $ob.spliceFields(
         this._raw,
-        this._dirtyMask,
+        __mask,
         20,
         (enc, fnum) => {
+          const __nestedBytes = __dirtyNested?.get(fnum);
+          if (__nestedBytes !== undefined) {
+            enc.writeTag(fnum, $ob.WireSubMsg);
+            enc.writeRawVarint(__nestedBytes.length);
+            enc.writeRaw(__nestedBytes);
+            return;
+          }
           switch (fnum) {
             case 1: {
-              const msg = { f1Uint32: this._f1Uint32! } as Partial<TestAllTypes>;
+              const msg = { f1Uint32: this._f1Uint32 } as Partial<TestAllTypes>;
               enc.writeUint(1, globalThis.Number(msg.f1Uint32 ?? msg.f1_uint32 ?? 0) >>> 0);
               break;
             }
             case 2: {
-              const msg = { f2Uint64: this._f2Uint64! } as Partial<TestAllTypes>;
+              const msg = { f2Uint64: this._f2Uint64 } as Partial<TestAllTypes>;
               enc.writeUint(2, msg.f2Uint64 ?? msg.f2_uint64 ?? 0);
               break;
             }
             case 3: {
-              const msg = { f3Sint32: this._f3Sint32! } as Partial<TestAllTypes>;
+              const msg = { f3Sint32: this._f3Sint32 } as Partial<TestAllTypes>;
               enc.writeInt(3, globalThis.Number(msg.f3Sint32 ?? msg.f3_sint32 ?? 0) | 0);
               break;
             }
             case 4: {
-              const msg = { f4Sint64: this._f4Sint64! } as Partial<TestAllTypes>;
+              const msg = { f4Sint64: this._f4Sint64 } as Partial<TestAllTypes>;
               enc.writeInt(4, msg.f4Sint64 ?? msg.f4_sint64 ?? 0);
               break;
             }
             case 5: {
-              const msg = { f5Bool: this._f5Bool! } as Partial<TestAllTypes>;
-              enc.writeBool(5, globalThis.Boolean(msg.f5Bool ?? msg.f5_bool));
+              const msg = { f5Bool: this._f5Bool } as Partial<TestAllTypes>;
+              enc.writeBool(5, !!(msg.f5Bool ?? msg.f5_bool));
               break;
             }
             case 6: {
-              const msg = { f6String: this._f6String! } as Partial<TestAllTypes>;
+              const msg = { f6String: this._f6String } as Partial<TestAllTypes>;
               enc.writeString(6, msg.f6String ?? msg.f6_string ?? '');
               break;
             }
             case 7: {
-              const msg = { f7Bytes: this._f7Bytes! } as Partial<TestAllTypes>;
+              const msg = { f7Bytes: this._f7Bytes } as Partial<TestAllTypes>;
               enc.writeBytes(7, msg.f7Bytes ?? msg.f7_bytes ?? new globalThis.Uint8Array(0));
               break;
             }
             case 8: {
-              const msg = { f8SubMsg: this._f8SubMsg! } as Partial<TestAllTypes>;
+              const msg = { f8SubMsg: this._f8SubMsg } as Partial<TestAllTypes>;
               {
                 const subVal = msg.f8SubMsg ?? msg.f8_sub_msg;
                 if (subVal !== null && subVal !== undefined) {
-                  enc.beginSubMsg(8, minBytesAllTypesSubMsg(subVal));
-                  encodeAllTypesSubMsg(enc, subVal, options);
+                  enc.beginSubMsg(8, minBytesAllTypesSubMsg(subVal, this._depth + 1, undefined));
+                  encodeAllTypesSubMsg(enc, subVal, options, this._depth + 1, undefined);
                   enc.endSubMsg();
                 }
               }
               break;
             }
             case 9: {
-              const msg = { f9StringArr: this._f9StringArr! } as Partial<TestAllTypes>;
+              const msg = { f9StringArr: this._f9StringArr } as Partial<TestAllTypes>;
+              if (this._depth + 1 > $ob.MaxNestingDepth)
+                throw new globalThis.Error(
+                  `omnibuf: encoding nesting depth ${this._depth + 1} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+                );
               enc.writeStringArr(9, msg.f9StringArr ?? msg.f9_string_arr ?? []);
               break;
             }
             case 10: {
-              const msg = { f10Uint32Arr: this._f10Uint32Arr! } as Partial<TestAllTypes>;
+              const msg = { f10Uint32Arr: this._f10Uint32Arr } as Partial<TestAllTypes>;
+              if (this._depth + 1 > $ob.MaxNestingDepth)
+                throw new globalThis.Error(
+                  `omnibuf: encoding nesting depth ${this._depth + 1} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+                );
               enc.writeUint32Arr(10, msg.f10Uint32Arr ?? msg.f10_uint32_arr ?? []);
               break;
             }
             case 11: {
-              const msg = { f11SubMsgArr: this._f11SubMsgArr! } as Partial<TestAllTypes>;
+              const msg = { f11SubMsgArr: this._f11SubMsgArr } as Partial<TestAllTypes>;
               {
+                if (this._depth + 1 > $ob.MaxNestingDepth)
+                  throw new globalThis.Error(
+                    `omnibuf: encoding nesting depth ${this._depth + 1} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+                  );
                 const arr = msg.f11SubMsgArr ?? msg.f11_sub_msg_arr ?? [];
-                let arrMin = 2 + arr.length * 2;
-                if (arr.length <= 64) {
+                let arrMin = 6 + arr.length * 9;
+                let hasLargeElem = false;
+                if (arrMin <= 16383) {
+                  arrMin = 6 + arr.length * 2;
                   for (let i = 0; i < arr.length; i++) {
                     const item = arr[i];
-                    if (item !== null && item !== undefined) arrMin += minBytesAllTypesSubMsg(item);
+                    if (item !== null && item !== undefined) {
+                      const em = minBytesAllTypesSubMsg(item, this._depth + 2, undefined);
+                      if (em > 16383) hasLargeElem = true;
+                      arrMin += em;
+                    }
+                    if (arrMin > 16383) break;
                   }
                 }
-                enc.beginSubMsgArr(11, arrMin);
+                enc.beginSubMsgArr(11, arrMin, arr.length);
                 for (let i = 0; i < arr.length; i++) {
                   const item = arr[i];
                   const elemMin =
-                    arrMin > 16383 && item !== null && item !== undefined
-                      ? minBytesAllTypesSubMsg(item)
+                    hasLargeElem && item !== null && item !== undefined
+                      ? minBytesAllTypesSubMsg(item, this._depth + 2, undefined)
                       : 0;
                   enc.beginSubMsgElem(elemMin);
-                  if (item !== null && item !== undefined) encodeAllTypesSubMsg(enc, item, options);
+                  if (item !== null && item !== undefined)
+                    encodeAllTypesSubMsg(enc, item, options, this._depth + 2, undefined);
                   enc.endSubMsgElem();
                 }
                 enc.endSubMsgArr();
@@ -3428,8 +3862,12 @@ export class OpaqueTestAllTypes {
               break;
             }
             case 12: {
-              const msg = { f12MapStrUint: this._f12MapStrUint! } as Partial<TestAllTypes>;
+              const msg = { f12MapStrUint: this._f12MapStrUint } as Partial<TestAllTypes>;
               {
+                if (this._depth + 1 > $ob.MaxNestingDepth)
+                  throw new globalThis.Error(
+                    `omnibuf: encoding nesting depth ${this._depth + 1} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
+                  );
                 const entries = globalThis.Object.entries(
                   msg.f12MapStrUint ?? msg.f12_map_str_uint ?? {},
                 );
@@ -3449,27 +3887,27 @@ export class OpaqueTestAllTypes {
               break;
             }
             case 13: {
-              const msg = { f13Float32: this._f13Float32! } as Partial<TestAllTypes>;
+              const msg = { f13Float32: this._f13Float32 } as Partial<TestAllTypes>;
               enc.writeFloat32(13, msg.f13Float32 ?? msg.f13_float32 ?? 0);
               break;
             }
             case 14: {
-              const msg = { f14Float64: this._f14Float64! } as Partial<TestAllTypes>;
+              const msg = { f14Float64: this._f14Float64 } as Partial<TestAllTypes>;
               enc.writeFloat64(14, msg.f14Float64 ?? msg.f14_float64 ?? 0);
               break;
             }
             case 15: {
-              const msg = { f15Fixed32: this._f15Fixed32! } as Partial<TestAllTypes>;
+              const msg = { f15Fixed32: this._f15Fixed32 } as Partial<TestAllTypes>;
               enc.writeFixed32(15, globalThis.Number(msg.f15Fixed32 ?? msg.f15_fixed32 ?? 0) >>> 0);
               break;
             }
             case 16: {
-              const msg = { f16Fixed64: this._f16Fixed64! } as Partial<TestAllTypes>;
+              const msg = { f16Fixed64: this._f16Fixed64 } as Partial<TestAllTypes>;
               enc.writeFixed64(16, msg.f16Fixed64 ?? msg.f16_fixed64 ?? 0);
               break;
             }
             case 20: {
-              const msg = { f20OverflowStr: this._f20OverflowStr! } as Partial<TestAllTypes>;
+              const msg = { f20OverflowStr: this._f20OverflowStr } as Partial<TestAllTypes>;
               enc.writeString(20, msg.f20OverflowStr ?? msg.f20_overflow_str ?? '');
               break;
             }

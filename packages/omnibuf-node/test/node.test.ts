@@ -41,9 +41,11 @@ import {
   createFrameEncoderStream,
   decodeBlind,
   decodeBlindJSON,
+  encodeTestAllTypes,
   handleConformanceRequest,
   loadDescriptorRegistrySync,
   marshalPeerUpdateOmniBuf,
+  marshalTestAllTypesOmniBuf,
   readField0SchemaMeta,
   readFrames,
   readPacketFileSync,
@@ -51,6 +53,8 @@ import {
   unmarshalTestAllTypesOmniBuf,
   writeFrame,
 } from '../src/index.js';
+import { Encoder, create, decodePeerUpdate, encodePeerUpdate } from '../src/index.js';
+import { TestAllTypesSchema } from '../src/gen/conformance_omnibuf.pb.js';
 
 const GOLDEN_DIR = fileURLToPath(new URL('../../../testdata/golden', import.meta.url));
 const CORPUS_PATH = fileURLToPath(
@@ -904,5 +908,62 @@ describe('@omnibuf/node - Byte-for-byte Verification Against Golden Files & Conf
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('zero-fills unused out.buffer tail on >256 KiB messages and guards generated codecs', () => {
+    // 1. >256 KiB message encoded via shared slab in @omnibuf/node must not expose uninitialized tail bytes
+    const bigPayload = new Uint8Array(300 * 1024);
+    bigPayload.fill(0xab);
+    const out = TestAllTypesSchema.encode(
+      create(TestAllTypesSchema, {
+        f7Bytes: bigPayload,
+      }),
+    );
+    assert.ok(out.byteLength > 300 * 1024);
+    const tailStart = out.byteOffset + out.byteLength;
+    const tail = new Uint8Array(out.buffer, tailStart);
+    for (let i = 0; i < tail.length; i++) {
+      if (tail[i] !== 0) {
+        assert.fail(`non-zero tail byte 0x${tail[i]!.toString(16)} at offset ${i}`);
+      }
+    }
+
+    // 2. Generated decode* rejects invalid recursionLimit with RangeError
+    const validPeer = marshalPeerUpdateOmniBuf({ asn: 64512, routerId: 'rtr-1' });
+    assert.throws(
+      () => unmarshalPeerUpdateOmniBuf(validPeer, { recursionLimit: Number.NaN }),
+      RangeError,
+    );
+    assert.throws(
+      () => decodePeerUpdate(validPeer, undefined, 0, { recursionLimit: Number.POSITIVE_INFINITY }),
+      RangeError,
+    );
+    assert.throws(
+      () => decodePeerUpdate(validPeer, undefined, 0, { recursionLimit: 33 }),
+      RangeError,
+    );
+
+    // 3. Generated decode* enforces maxAllocBytes / maxElements on empty submessage arrays
+    const enc = new Encoder(1024);
+    enc.beginSubMsgArr(10, 0, 300); // PeerUpdate.neighbors (field 10)
+    for (let i = 0; i < 300; i++) {
+      enc.beginSubMsgElem();
+      enc.endSubMsgElem();
+    }
+    enc.endSubMsgArr();
+    const bombPkt = enc.finish();
+    assert.throws(
+      () => unmarshalPeerUpdateOmniBuf(bombPkt, { maxElements: 50 }),
+      /allocation limit exceeded/,
+    );
+    assert.throws(
+      () => unmarshalPeerUpdateOmniBuf(bombPkt, { maxElements: 5000, maxAllocBytes: 4096 }),
+      /allocation limit exceeded/,
+    );
+
+    // 4. Verify generated encode* functions are wired cleanly
+    assert.equal(typeof encodePeerUpdate, 'function');
+    assert.equal(typeof encodeTestAllTypes, 'function');
+    assert.equal(typeof marshalTestAllTypesOmniBuf, 'function');
   });
 });

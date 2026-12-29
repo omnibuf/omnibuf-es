@@ -147,4 +147,51 @@ describe('@omnibuf/connect', () => {
       (err: unknown) => err instanceof ConnectError && err.code === Code.ResourceExhausted,
     );
   });
+
+  it('handles case-insensitive Application/X-OmniBuf Content-Type as self-describing', async () => {
+    const handler = createConnectUnaryHandler(
+      {
+        requestSchema: PingRequestSchema,
+        responseSchema: PingResponseSchema,
+        deterministic: true,
+      },
+      (req) =>
+        create(PingResponseSchema, {
+          ok: true,
+          message: `pong:${req.routerId}`,
+          asn: req.asn,
+        }),
+    );
+
+    const fetchHandler = createFetchHandler(handler);
+    const reqCodec = createConnectCodec({
+      schema: PingRequestSchema,
+      selfDescribing: true,
+      deterministic: true,
+    });
+    const bodyBytes = reqCodec.serialize(
+      create(PingRequestSchema, { asn: 64513, routerId: 'mixed-case-rtr' }),
+    );
+    const bodyBuf = new Uint8Array(new ArrayBuffer(bodyBytes.byteLength));
+    bodyBuf.set(bodyBytes);
+
+    const res = await fetchHandler(
+      new Request('https://rpc.example.test/omnibuf.test.v1.PingService/Ping', {
+        method: 'POST',
+        headers: {
+          'content-type': 'Application/X-OmniBuf',
+          'connect-protocol-version': '1',
+        },
+        body: bodyBuf,
+      }),
+    );
+
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), CONTENT_TYPE_CONNECT_SELF_DESCRIBING);
+    const resBytes = new Uint8Array(await res.arrayBuffer());
+    const blind = decodeBlind(resBytes) as Record<string, unknown>;
+    assert.equal(blind['ok'], true);
+    assert.equal(blind['message'], 'pong:mixed-case-rtr');
+    assert.equal(blind['asn'], 64513);
+  });
 });

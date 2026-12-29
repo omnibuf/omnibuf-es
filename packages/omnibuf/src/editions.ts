@@ -6,7 +6,7 @@ import {
   type EnumDescriptorProtoJSON,
   type FileDescriptorProtoJSON,
 } from './protobuf-es.js';
-import { encodeUTF8 } from './wire.js';
+import { MaxNestingDepth, encodeUTF8 } from './wire.js';
 
 const SUPPORTED_EDITIONS = new Set<number | string>([
   1000,
@@ -511,7 +511,13 @@ export function buildEnumMetaMap(files: readonly FileDescriptorProtoJSON[]): Map
       prefix: string,
       msg: DescriptorProtoJSON,
       parentFeatures: EditionFeatures,
+      depth = 0,
     ): void => {
+      if (depth > MaxNestingDepth) {
+        throw new Error(
+          `omnibuf: FileDescriptorSet message nesting depth ${depth} exceeds MaxNestingDepth (${MaxNestingDepth})`,
+        );
+      }
       const fullName = prefix ? `${prefix}.${msg.name ?? ''}` : (msg.name ?? '');
       const msgFeatures = isEditions
         ? mergeEditionFeatures(parentFeatures, msg.options?.features)
@@ -520,7 +526,7 @@ export function buildEnumMetaMap(files: readonly FileDescriptorProtoJSON[]): Map
         recordEnum(fullName, en, msgFeatures);
       }
       for (const nested of msg.nestedType ?? []) {
-        visitMsg(fullName, nested, msgFeatures);
+        visitMsg(fullName, nested, msgFeatures, depth + 1);
       }
     };
 
@@ -612,7 +618,13 @@ export function resolveEditionFile(
     parent: EditionFeatures,
     enclosingScope: string,
     mapFieldFeatures?: EditionFeatures,
+    depth = 0,
   ): void => {
+    if (depth > MaxNestingDepth) {
+      throw new Error(
+        `omnibuf: FileDescriptorSet message nesting depth ${depth} exceeds MaxNestingDepth (${MaxNestingDepth})`,
+      );
+    }
     const fullName = enclosingScope ? `${enclosingScope}.${m.name ?? ''}` : (m.name ?? '');
     if ((m.extensionRange?.length ?? 0) > 0) {
       throw new Error(`omnibuf: editions extension ranges are not supported (${fullName})`);
@@ -705,7 +717,7 @@ export function resolveEditionFile(
     }
 
     for (const nested of m.nestedType ?? []) {
-      visit(nested, features, fullName, mapFieldOverrides.get(nested));
+      visit(nested, features, fullName, mapFieldOverrides.get(nested), depth + 1);
     }
   };
 

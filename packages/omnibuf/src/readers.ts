@@ -5,6 +5,7 @@
 import { Encoder } from './encoder.js';
 import { validateMessage, validateValue } from './validation.js';
 import {
+  DecodeBudget,
   MaxNestingDepth,
   WireArray,
   WireBoolFalse,
@@ -21,6 +22,7 @@ import {
   WireString,
   WireSubMsg,
   WireUint,
+  assertValidUTF8,
   decodeUTF8,
   decodeVarint,
   decodeVarintAuto,
@@ -557,6 +559,82 @@ export function readSubMsgArrElem(
   }
 }
 
+function scanStringBytesInSubMsg(
+  body: Uint8Array,
+  targetField: number,
+  depth: number,
+): { bytes: Uint8Array; found: boolean; valid: boolean } {
+  if (depth > MaxNestingDepth) {
+    return { bytes: new Uint8Array(0), found: false, valid: false };
+  }
+  let pos = 0;
+  const n = body.length;
+  let lastBytes: Uint8Array = new Uint8Array(0);
+  let found = false;
+  while (pos < n) {
+    let fnum: number;
+    let wt: number;
+    const b0 = body[pos]!;
+    if ((b0 & 1) !== 0) {
+      fnum = b0 >>> 5;
+      wt = (b0 >>> 1) & 0x0f;
+      pos += 1;
+    } else if ((b0 & 2) !== 0) {
+      if (pos + 2 > n) return { bytes: new Uint8Array(0), found: false, valid: false };
+      const u16 = (b0 | (body[pos + 1]! << 8)) >>> 2;
+      fnum = u16 >>> 4;
+      wt = u16 & 0x0f;
+      pos += 2;
+    } else {
+      const [tag, tn] = decodeVarintBigInt(body, pos, n);
+      if (tn === 0 || tag >> 4n > 536870911n) {
+        return { bytes: new Uint8Array(0), found: false, valid: false };
+      }
+      fnum = Number(tag >> 4n);
+      wt = Number(tag & 0x0fn);
+      pos += tn;
+    }
+    if (fnum === 0) {
+      const f0End = validateField0At(body, pos, wt, depth);
+      if (f0End < 0) return { bytes: new Uint8Array(0), found: false, valid: false };
+      pos = f0End;
+      continue;
+    }
+    if (fnum === targetField && wt === WireString) {
+      if (pos >= n) return { bytes: new Uint8Array(0), found: false, valid: false };
+      let strLen: number;
+      let sStart: number;
+      const lb = body[pos]!;
+      if ((lb & 1) !== 0) {
+        strLen = lb >>> 1;
+        sStart = pos + 1;
+      } else {
+        const [len64, ln] = decodeVarintBigInt(body, pos, n);
+        if (ln === 0 || len64 > BigInt(n - (pos + ln))) {
+          return { bytes: new Uint8Array(0), found: false, valid: false };
+        }
+        strLen = Number(len64);
+        sStart = pos + ln;
+      }
+      const sEnd = sStart + strLen;
+      if (sEnd > n) return { bytes: new Uint8Array(0), found: false, valid: false };
+      try {
+        assertValidUTF8(body, sStart, sEnd);
+      } catch {
+        return { bytes: new Uint8Array(0), found: false, valid: false };
+      }
+      lastBytes = body.subarray(sStart, sEnd);
+      found = true;
+      pos = sEnd;
+      continue;
+    }
+    const nextPos = skipValidatedValue(body, pos, wt);
+    if (nextPos < 0) return { bytes: new Uint8Array(0), found: false, valid: false };
+    pos = nextPos;
+  }
+  return { bytes: lastBytes, found, valid: true };
+}
+
 export function readNestedStringBytes(
   packet: Uint8Array,
   subMsgField: number,
@@ -576,9 +654,12 @@ export function readNestedStringBytes(
     if (!valid) return [new Uint8Array(0), false];
     if (!matched) return [lastBytes, found];
     pos = nextPos;
-    const [b, ok] = readStringBytes(body, targetField);
-    if (ok) {
-      lastBytes = b;
+    const scanned = scanStringBytesInSubMsg(body, targetField, 1);
+    if (!scanned.valid) {
+      return [new Uint8Array(0), false];
+    }
+    if (scanned.found) {
+      lastBytes = scanned.bytes;
       found = true;
     }
   }
@@ -732,11 +813,16 @@ export function countedArrLen(
   }
 }
 
-export function appendStringArrBody(dst: string[], body: Uint8Array): [out: string[], ok: boolean] {
+export function appendStringArrBody(
+  dst: string[],
+  body: Uint8Array,
+  budget?: DecodeBudget,
+): [out: string[], ok: boolean] {
   const origLen = dst.length;
   const n = body.length;
   const [elemType, c, startP, ok] = parseArrayHeader(body);
   if (!ok || elemType !== WireString) return [[], false];
+  budget?.consume(c, 8);
   let p = startP;
   for (let i = 0; i < c; i++) {
     if (p >= n) {
@@ -768,6 +854,7 @@ export function appendStringArrBody(dst: string[], body: Uint8Array): [out: stri
       dst.length = origLen;
       return [[], false];
     }
+    budget?.consumeBytes(lenNum);
     try {
       dst.push(decodeUTF8(body, p, p + lenNum));
     } catch {
@@ -787,12 +874,14 @@ export function appendBytesArrBody(
   dst: Uint8Array[],
   body: Uint8Array,
   zeroCopy = false,
+  budget?: DecodeBudget,
 ): [out: Uint8Array[], ok: boolean] {
   const origLen = dst.length;
   const [elemType, c, startP, ok] = parseArrayHeader(body);
   if (!ok || elemType !== WireBytes) {
     return [[], false];
   }
+  budget?.consume(c, 8);
   let p = startP;
   for (let i = 0; i < c; i++) {
     const [sLen, sn] = decodeVarintBigInt(body, p);
@@ -802,6 +891,7 @@ export function appendBytesArrBody(
     }
     p += sn;
     const lenNum = Number(sLen);
+    budget?.consumeBytes(lenNum);
     const sub = body.subarray(p, p + lenNum);
     dst.push(zeroCopy ? sub : sub.slice());
     p += lenNum;
@@ -813,12 +903,17 @@ export function appendBytesArrBody(
   return [dst, true];
 }
 
-export function appendBoolArrBody(dst: boolean[], body: Uint8Array): [out: boolean[], ok: boolean] {
+export function appendBoolArrBody(
+  dst: boolean[],
+  body: Uint8Array,
+  budget?: DecodeBudget,
+): [out: boolean[], ok: boolean] {
   const origLen = dst.length;
   const [elemType, c, startP, ok] = parseArrayHeader(body);
   if (!ok || elemType !== WireBoolFalse || body.length - startP !== c) {
     return [[], false];
   }
+  budget?.consume(c, 8);
   for (let i = 0; i < c; i++) {
     const b = body[startP + i]!;
     if (b !== 0 && b !== 1) {
@@ -830,11 +925,16 @@ export function appendBoolArrBody(dst: boolean[], body: Uint8Array): [out: boole
   return [dst, true];
 }
 
-export function appendUint32ArrBody(dst: number[], body: Uint8Array): [out: number[], ok: boolean] {
+export function appendUint32ArrBody(
+  dst: number[],
+  body: Uint8Array,
+  budget?: DecodeBudget,
+): [out: number[], ok: boolean] {
   const origLen = dst.length;
   const n = body.length;
   const [elemType, c, startP, ok] = parseArrayHeader(body);
   if (!ok || elemType !== WireUint) return [[], false];
+  budget?.consume(c, 8);
   let p = startP;
   for (let i = 0; i < c; i++) {
     if (p >= n) {
@@ -879,13 +979,18 @@ export function appendUint32ArrBody(dst: number[], body: Uint8Array): [out: numb
   return [dst, true];
 }
 
-export function appendEnumArrBody(dst: number[], body: Uint8Array): [out: number[], ok: boolean] {
+export function appendEnumArrBody(
+  dst: number[],
+  body: Uint8Array,
+  budget?: DecodeBudget,
+): [out: number[], ok: boolean] {
   const origLen = dst.length;
   const n = body.length;
   const [elemType, c, startP, ok] = parseArrayHeader(body);
   if (!ok || elemType !== WireSint) {
     return [[], false];
   }
+  budget?.consume(c, 8);
   let p = startP;
   dst.length = origLen + c;
   for (let i = 0; i < c; i++) {
@@ -937,6 +1042,7 @@ export const appendSint32ArrBody = appendEnumArrBody;
 export function appendUintArrAutoBody(
   dst: (number | bigint)[],
   body: Uint8Array,
+  budget?: DecodeBudget,
 ): [out: (number | bigint)[], ok: boolean] {
   const origLen = dst.length;
   const n = body.length;
@@ -944,6 +1050,7 @@ export function appendUintArrAutoBody(
   if (!ok || elemType !== WireUint) {
     return [[], false];
   }
+  budget?.consume(c, 8);
   let p = startP;
   dst.length = origLen + c;
   for (let i = 0; i < c; i++) {
@@ -993,6 +1100,7 @@ export function appendUintArrAutoBody(
 export function appendSintArrAutoBody(
   dst: (number | bigint)[],
   body: Uint8Array,
+  budget?: DecodeBudget,
 ): [out: (number | bigint)[], ok: boolean] {
   const origLen = dst.length;
   const n = body.length;
@@ -1000,6 +1108,7 @@ export function appendSintArrAutoBody(
   if (!ok || elemType !== WireSint) {
     return [[], false];
   }
+  budget?.consume(c, 8);
   let p = startP;
   dst.length = origLen + c;
   for (let i = 0; i < c; i++) {
@@ -1058,11 +1167,13 @@ export function appendSintArrAutoBody(
 export function appendFloat32ArrBody(
   dst: number[],
   body: Uint8Array,
+  budget?: DecodeBudget,
 ): [out: number[], ok: boolean] {
   const [elemType, c, startP, ok] = parseArrayHeader(body);
   if (!ok || elemType !== WireFloat32 || body.length - startP !== c * 4) {
     return [[], false];
   }
+  budget?.consume(c, 8);
   if (c === 0) return [dst, true];
   const base = dst.length;
   dst.length = base + c;
@@ -1078,11 +1189,13 @@ export function appendFloat32ArrBody(
 export function appendFloat64ArrBody(
   dst: number[],
   body: Uint8Array,
+  budget?: DecodeBudget,
 ): [out: number[], ok: boolean] {
   const [elemType, c, startP, ok] = parseArrayHeader(body);
   if (!ok || elemType !== WireFloat64 || body.length - startP !== c * 8) {
     return [[], false];
   }
+  budget?.consume(c, 8);
   if (c === 0) return [dst, true];
   const base = dst.length;
   dst.length = base + c;
