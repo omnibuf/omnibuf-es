@@ -2100,4 +2100,40 @@ describe('@omnibuf/core - Tier 2 (@bufbuild/protobuf DescMessage) & Tier 3 (Deco
     };
     assert.throws(() => resolveEditionFile(editionsFile), /MaxNestingDepth/);
   });
+
+  it('encodes ASCII, multi-byte UTF-8, and isolated surrogates identically across short/medium/long cutoffs', () => {
+    const cases = [
+      '',
+      'a',
+      'a'.repeat(16),
+      'a'.repeat(17),
+      'a'.repeat(42),
+      'a'.repeat(43),
+      'a'.repeat(64),
+      'a'.repeat(65),
+      'café',
+      '🚀'.repeat(8),
+      'a'.repeat(15) + 'é',
+      'a'.repeat(16) + 'é',
+      '中'.repeat(45), // 135 UTF-8 bytes (>127B 2-byte length varint) within n<=64
+      '中'.repeat(64), // 192 UTF-8 bytes
+      '\ud800',
+      'a'.repeat(10) + '\ud800' + 'b',
+      'a'.repeat(20) + '\udc00' + 'b',
+      'a'.repeat(45) + '\ud800' + 'b',
+      'a'.repeat(70) + '\ud800' + 'b',
+    ];
+    const te = new TextEncoder();
+    const td = new TextDecoder('utf-8', { fatal: true });
+    for (const s of cases) {
+      const expected = td.decode(te.encode(s));
+      const enc1 = new Encoder(32);
+      enc1.writeString(2, s);
+      assert.deepEqual(readString(enc1.finish(), 2), [expected, true]);
+
+      const enc2 = new Encoder(32);
+      enc2.writeStringArr(7, [s, 'ok', s]);
+      assert.deepEqual(readStringArr(enc2.finish(), 7), [[expected, 'ok', expected], true]);
+    }
+  });
 });

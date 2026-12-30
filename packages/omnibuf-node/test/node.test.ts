@@ -53,7 +53,7 @@ import {
   unmarshalTestAllTypesOmniBuf,
   writeFrame,
 } from '../src/index.js';
-import { Encoder, create, decodePeerUpdate, encodePeerUpdate } from '../src/index.js';
+import { Encoder, create, decodePeerUpdate, encodePeerUpdate, toBinary } from '../src/index.js';
 import { TestAllTypesSchema } from '../src/gen/conformance_omnibuf.pb.js';
 
 const GOLDEN_DIR = fileURLToPath(new URL('../../../testdata/golden', import.meta.url));
@@ -965,5 +965,15 @@ describe('@omnibuf/node - Byte-for-byte Verification Against Golden Files & Conf
     assert.equal(typeof encodePeerUpdate, 'function');
     assert.equal(typeof encodeTestAllTypes, 'function');
     assert.equal(typeof marshalTestAllTypesOmniBuf, 'function');
+
+    // 5. Generated flat encoders detect self-cycles and keep $unknown non-enumerable
+    const peer = create(PeerUpdateSchema, { asn: 64512, routerId: 'rtr-1' });
+    assert.equal(Object.keys(peer).includes('$unknown'), false);
+    const cycLoc = create(PeerUpdateSchema, { asn: 1 });
+    (cycLoc as unknown as { location: unknown }).location = cycLoc;
+    assert.throws(() => toBinary(PeerUpdateSchema, cycLoc), /cyclic/i);
+    const cycNb = create(PeerUpdateSchema, { asn: 2 });
+    (cycNb as unknown as { neighbors: unknown[] }).neighbors = [cycNb];
+    assert.throws(() => toBinary(PeerUpdateSchema, cycNb), /cyclic/i);
   });
 });

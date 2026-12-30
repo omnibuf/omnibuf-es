@@ -69,7 +69,7 @@ export const NodeBufferStringCodec: StringCodec = {
     const b = Buffer.from(dst.buffer, dst.byteOffset, dst.byteLength) as Buffer & {
       utf8Write(str: string, offset: number): number;
     };
-    return (str: string, offset: number): number => b.utf8Write(str, offset);
+    return b.utf8Write.bind(b);
   },
 };
 

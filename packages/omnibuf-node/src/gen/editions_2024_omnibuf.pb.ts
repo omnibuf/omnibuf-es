@@ -28,11 +28,18 @@ export const Editions2024ChildSchema: $ob.MessageSchema<
 
 class Editions2024ChildMsg implements Editions2024Child {
   declare $typeName: 'omnibuf.conformance.Editions2024Child';
+  declare $unknown?: $ob.UnknownField[] | undefined;
   id: number | undefined = undefined;
   note: string | undefined = undefined;
 }
 globalThis.Object.defineProperty(Editions2024ChildMsg.prototype, '$typeName', {
   value: 'omnibuf.conformance.Editions2024Child',
+  enumerable: false,
+  writable: true,
+  configurable: true,
+});
+globalThis.Object.defineProperty(Editions2024ChildMsg.prototype, '$unknown', {
+  value: undefined,
   enumerable: false,
   writable: true,
   configurable: true,
@@ -69,24 +76,129 @@ export function encodeEditions2024Child(
       `omnibuf: encoding nesting depth ${depth} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
     );
   }
+  const __writeUnknown = options?.writeUnknownFields === true;
+  let buf = enc.rawBuf;
+  let strWriter = enc.rawStrWriter;
+  let p = enc.rawPos;
+  if (p + 10 > buf.length) {
+    enc.setPos(p);
+    enc.ensureCapacity(10);
+    buf = enc.rawBuf;
+    strWriter = enc.rawStrWriter;
+  }
   {
     const __v = globalThis.Object.getOwnPropertyDescriptor(msg, 'id')?.value;
     if (__v !== undefined && __v !== null) {
-      enc.writeInt(1, globalThis.Number(__v ?? 0) | 0);
+      {
+        const __si = globalThis.Number(__v ?? 0) | 0;
+        const __iv = ((__si << 1) ^ (__si >> 31)) >>> 0;
+        buf[p++] = 35;
+        if (__iv <= 127) {
+          buf[p++] = (__iv << 1) | 1;
+        } else if (__iv <= 16383) {
+          const __u16 = (__iv << 2) | 2;
+          buf[p++] = __u16 & 0xff;
+          buf[p++] = (__u16 >>> 8) & 0xff;
+        } else if (__iv <= 536870911) {
+          const __w32 = ((__iv << 3) | 4) >>> 0;
+          buf[p++] = __w32 & 0xff;
+          buf[p++] = (__w32 >>> 8) & 0xff;
+          buf[p++] = (__w32 >>> 16) & 0xff;
+          buf[p++] = (__w32 >>> 24) & 0xff;
+        } else {
+          buf[p++] = 0;
+          buf[p++] = __iv & 0xff;
+          buf[p++] = (__iv >>> 8) & 0xff;
+          buf[p++] = (__iv >>> 16) & 0xff;
+          buf[p++] = (__iv >>> 24) & 0xff;
+          buf[p++] = 0;
+          buf[p++] = 0;
+          buf[p++] = 0;
+          buf[p++] = 0;
+        }
+      }
     }
   }
   {
     const __v = globalThis.Object.getOwnPropertyDescriptor(msg, 'note')?.value;
     if (__v !== undefined && __v !== null) {
-      enc.writeString(2, __v ?? '');
+      {
+        const __sn = __v.length;
+        if (__sn === 0) {
+          if (p + 2 > buf.length) {
+            enc.setPos(p);
+            enc.ensureCapacity(2);
+            buf = enc.rawBuf;
+            strWriter = enc.rawStrWriter;
+          }
+          buf[p++] = 85;
+          buf[p++] = 1;
+        } else if (__sn <= 16) {
+          if (p + 2 + __sn > buf.length) {
+            enc.setPos(p);
+            enc.ensureCapacity(2 + __sn * 3);
+            buf = enc.rawBuf;
+            strWriter = enc.rawStrWriter;
+          }
+          buf[p++] = 85;
+          const __base = p + 1;
+          let __i = 0;
+          for (; __i < __sn; __i++) {
+            const __c = __v.charCodeAt(__i);
+            if (__c >= 0x80) break;
+            buf[__base + __i] = __c;
+          }
+          if (__i === __sn) {
+            buf[p] = (__sn << 1) | 1;
+            p = __base + __sn;
+          } else {
+            enc.setPos(p);
+            enc.writeRawStringPayload(__v);
+            buf = enc.rawBuf;
+            strWriter = enc.rawStrWriter;
+            p = enc.rawPos;
+          }
+        } else if (__sn <= 42 && strWriter !== null) {
+          if (p + 2 + __sn * 3 > buf.length) {
+            enc.setPos(p);
+            enc.ensureCapacity(2 + __sn * 3);
+            buf = enc.rawBuf;
+            strWriter = enc.rawStrWriter;
+          }
+          buf[p++] = 85;
+          const __w = strWriter!(__v, p + 1);
+          buf[p] = (__w << 1) | 1;
+          p += 1 + __w;
+        } else {
+          if (p + 1 > buf.length) {
+            enc.setPos(p);
+            enc.ensureCapacity(1);
+            buf = enc.rawBuf;
+            strWriter = enc.rawStrWriter;
+          }
+          buf[p++] = 85;
+          enc.setPos(p);
+          enc.writeRawStringPayload(__v);
+          buf = enc.rawBuf;
+          strWriter = enc.rawStrWriter;
+          p = enc.rawPos;
+        }
+      }
     }
   }
-  if (options?.writeUnknownFields && globalThis.Array.isArray((msg as any).$unknown)) {
-    for (const uf of (msg as any).$unknown as $ob.UnknownField[]) {
-      enc.writeTag(uf.no, uf.wireType);
-      enc.writeRaw(uf.data);
+  if (__writeUnknown) {
+    const __unk = (msg as any).$unknown;
+    if (__unk !== undefined && globalThis.Array.isArray(__unk)) {
+      enc.setPos(p);
+      for (let __ui = 0; __ui < __unk.length; __ui++) {
+        const __uf = __unk[__ui] as $ob.UnknownField;
+        enc.writeTag(__uf.no, __uf.wireType);
+        enc.writeRaw(__uf.data);
+      }
+      p = enc.rawPos;
     }
   }
+  enc.setPos(p);
 }
 
 export function marshalEditions2024ChildOmniBuf(
@@ -246,7 +358,11 @@ export function decodeEditions2024Child(
       }
     }
   }
-  if (unknownFields !== null && unknownFields.length > 0 && !('$unknown' in out)) {
+  if (
+    unknownFields !== null &&
+    unknownFields.length > 0 &&
+    (out as any).$unknown !== unknownFields
+  ) {
     globalThis.Object.defineProperty(out, '$unknown', {
       value: unknownFields,
       enumerable: false,
@@ -544,6 +660,7 @@ export const TestEditions2024Schema: $ob.MessageSchema<
 
 class TestEditions2024Msg implements TestEditions2024 {
   declare $typeName: 'omnibuf.conformance.TestEditions2024';
+  declare $unknown?: $ob.UnknownField[] | undefined;
   choice:
     | { case: 'choiceInt'; value: number }
     | { case: 'choiceText'; value: string }
@@ -703,6 +820,12 @@ globalThis.Object.defineProperty(TestEditions2024Msg.prototype, '$typeName', {
   writable: true,
   configurable: true,
 });
+globalThis.Object.defineProperty(TestEditions2024Msg.prototype, '$unknown', {
+  value: undefined,
+  enumerable: false,
+  writable: true,
+  configurable: true,
+});
 
 export function createTestEditions2024(
   init?: $ob.MessageInitShape<typeof TestEditions2024Schema>,
@@ -751,18 +874,60 @@ export function encodeTestEditions2024(
       `omnibuf: encoding nesting depth ${depth} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
     );
   }
-  const __visiting = visiting ?? new globalThis.Set<object>();
-  if (__visiting.has(msg)) {
-    throw new globalThis.Error('omnibuf: cyclic message reference detected during encoding');
+  if (visiting !== undefined) {
+    if (visiting.has(msg)) {
+      throw new globalThis.Error('omnibuf: cyclic message reference detected during encoding');
+    }
+    visiting.add(msg);
+  } else {
+    enc.pushVisit(msg);
   }
-  __visiting.add(msg);
   try {
+    const __writeUnknown = options?.writeUnknownFields === true;
+    let buf = enc.rawBuf;
+    let view = enc.rawView;
+    let strWriter = enc.rawStrWriter;
+    let p = enc.rawPos;
+    if (p + 11 > buf.length) {
+      enc.setPos(p);
+      enc.ensureCapacity(11);
+      buf = enc.rawBuf;
+      view = enc.rawView;
+      strWriter = enc.rawStrWriter;
+    }
     {
       const __v =
         globalThis.Object.getOwnPropertyDescriptor(msg, 'explicitInt')?.value ??
         globalThis.Object.getOwnPropertyDescriptor(msg, 'explicit_int')?.value;
       if (__v !== undefined && __v !== null) {
-        enc.writeInt(1, globalThis.Number(__v ?? 0) | 0);
+        {
+          const __si = globalThis.Number(__v ?? 0) | 0;
+          const __iv = ((__si << 1) ^ (__si >> 31)) >>> 0;
+          buf[p++] = 35;
+          if (__iv <= 127) {
+            buf[p++] = (__iv << 1) | 1;
+          } else if (__iv <= 16383) {
+            const __u16 = (__iv << 2) | 2;
+            buf[p++] = __u16 & 0xff;
+            buf[p++] = (__u16 >>> 8) & 0xff;
+          } else if (__iv <= 536870911) {
+            const __w32 = ((__iv << 3) | 4) >>> 0;
+            buf[p++] = __w32 & 0xff;
+            buf[p++] = (__w32 >>> 8) & 0xff;
+            buf[p++] = (__w32 >>> 16) & 0xff;
+            buf[p++] = (__w32 >>> 24) & 0xff;
+          } else {
+            buf[p++] = 0;
+            buf[p++] = __iv & 0xff;
+            buf[p++] = (__iv >>> 8) & 0xff;
+            buf[p++] = (__iv >>> 16) & 0xff;
+            buf[p++] = (__iv >>> 24) & 0xff;
+            buf[p++] = 0;
+            buf[p++] = 0;
+            buf[p++] = 0;
+            buf[p++] = 0;
+          }
+        }
       }
     }
     {
@@ -770,7 +935,7 @@ export function encodeTestEditions2024(
         globalThis.Object.getOwnPropertyDescriptor(msg, 'explicitBool')?.value ??
         globalThis.Object.getOwnPropertyDescriptor(msg, 'explicit_bool')?.value;
       if (__v !== undefined && __v !== null) {
-        enc.writeBool(2, !!__v);
+        buf[p++] = __v ? 71 : 69;
       }
     }
     {
@@ -778,9 +943,77 @@ export function encodeTestEditions2024(
         globalThis.Object.getOwnPropertyDescriptor(msg, 'explicitString')?.value ??
         globalThis.Object.getOwnPropertyDescriptor(msg, 'explicit_string')?.value;
       if (__v !== undefined && __v !== null) {
-        enc.writeString(3, __v ?? '');
+        {
+          const __sn = __v.length;
+          if (__sn === 0) {
+            if (p + 2 > buf.length) {
+              enc.setPos(p);
+              enc.ensureCapacity(2);
+              buf = enc.rawBuf;
+              view = enc.rawView;
+              strWriter = enc.rawStrWriter;
+            }
+            buf[p++] = 117;
+            buf[p++] = 1;
+          } else if (__sn <= 16) {
+            if (p + 2 + __sn > buf.length) {
+              enc.setPos(p);
+              enc.ensureCapacity(2 + __sn * 3);
+              buf = enc.rawBuf;
+              view = enc.rawView;
+              strWriter = enc.rawStrWriter;
+            }
+            buf[p++] = 117;
+            const __base = p + 1;
+            let __i = 0;
+            for (; __i < __sn; __i++) {
+              const __c = __v.charCodeAt(__i);
+              if (__c >= 0x80) break;
+              buf[__base + __i] = __c;
+            }
+            if (__i === __sn) {
+              buf[p] = (__sn << 1) | 1;
+              p = __base + __sn;
+            } else {
+              enc.setPos(p);
+              enc.writeRawStringPayload(__v);
+              buf = enc.rawBuf;
+              view = enc.rawView;
+              strWriter = enc.rawStrWriter;
+              p = enc.rawPos;
+            }
+          } else if (__sn <= 42 && strWriter !== null) {
+            if (p + 2 + __sn * 3 > buf.length) {
+              enc.setPos(p);
+              enc.ensureCapacity(2 + __sn * 3);
+              buf = enc.rawBuf;
+              view = enc.rawView;
+              strWriter = enc.rawStrWriter;
+            }
+            buf[p++] = 117;
+            const __w = strWriter!(__v, p + 1);
+            buf[p] = (__w << 1) | 1;
+            p += 1 + __w;
+          } else {
+            if (p + 1 > buf.length) {
+              enc.setPos(p);
+              enc.ensureCapacity(1);
+              buf = enc.rawBuf;
+              view = enc.rawView;
+              strWriter = enc.rawStrWriter;
+            }
+            buf[p++] = 117;
+            enc.setPos(p);
+            enc.writeRawStringPayload(__v);
+            buf = enc.rawBuf;
+            view = enc.rawView;
+            strWriter = enc.rawStrWriter;
+            p = enc.rawPos;
+          }
+        }
       }
     }
+    enc.setPos(p);
     {
       const __v =
         globalThis.Object.getOwnPropertyDescriptor(msg, 'explicitBytes')?.value ??
@@ -789,48 +1022,144 @@ export function encodeTestEditions2024(
         enc.writeBytes(4, __v ?? new globalThis.Uint8Array(0));
       }
     }
+    buf = enc.rawBuf;
+    view = enc.rawView;
+    strWriter = enc.rawStrWriter;
+    p = enc.rawPos;
+    if (p + 31 > buf.length) {
+      enc.setPos(p);
+      enc.ensureCapacity(31);
+      buf = enc.rawBuf;
+      view = enc.rawView;
+      strWriter = enc.rawStrWriter;
+    }
     {
       const __v =
         globalThis.Object.getOwnPropertyDescriptor(msg, 'explicitDouble')?.value ??
         globalThis.Object.getOwnPropertyDescriptor(msg, 'explicit_double')?.value;
       if (__v !== undefined && __v !== null) {
-        enc.writeFloat64(5, __v ?? 0);
+        buf[p++] = 179;
+        view.setFloat64(p, __v ?? 0, true);
+        p += 8;
       }
     }
     {
       const __v = globalThis.Object.getOwnPropertyDescriptor(msg, 'status')?.value;
       if (__v !== undefined && __v !== null) {
-        enc.writeInt(6, globalThis.Number(__v ?? 0) | 0);
+        {
+          const __si = globalThis.Number(__v ?? 0) | 0;
+          const __iv = ((__si << 1) ^ (__si >> 31)) >>> 0;
+          buf[p++] = 195;
+          if (__iv <= 127) {
+            buf[p++] = (__iv << 1) | 1;
+          } else if (__iv <= 16383) {
+            const __u16 = (__iv << 2) | 2;
+            buf[p++] = __u16 & 0xff;
+            buf[p++] = (__u16 >>> 8) & 0xff;
+          } else if (__iv <= 536870911) {
+            const __w32 = ((__iv << 3) | 4) >>> 0;
+            buf[p++] = __w32 & 0xff;
+            buf[p++] = (__w32 >>> 8) & 0xff;
+            buf[p++] = (__w32 >>> 16) & 0xff;
+            buf[p++] = (__w32 >>> 24) & 0xff;
+          } else {
+            buf[p++] = 0;
+            buf[p++] = __iv & 0xff;
+            buf[p++] = (__iv >>> 8) & 0xff;
+            buf[p++] = (__iv >>> 16) & 0xff;
+            buf[p++] = (__iv >>> 24) & 0xff;
+            buf[p++] = 0;
+            buf[p++] = 0;
+            buf[p++] = 0;
+            buf[p++] = 0;
+          }
+        }
       }
     }
-    enc.writeInt(7, globalThis.Number(msg.implicitCount ?? msg.implicit_count ?? 0) | 0);
-    enc.writeBool(8, !!(msg.implicitFlag ?? msg.implicit_flag));
+    {
+      const __si = globalThis.Number(msg.implicitCount ?? msg.implicit_count ?? 0) | 0;
+      const __iv = ((__si << 1) ^ (__si >> 31)) >>> 0;
+      buf[p++] = 227;
+      if (__iv <= 127) {
+        buf[p++] = (__iv << 1) | 1;
+      } else if (__iv <= 16383) {
+        const __u16 = (__iv << 2) | 2;
+        buf[p++] = __u16 & 0xff;
+        buf[p++] = (__u16 >>> 8) & 0xff;
+      } else if (__iv <= 536870911) {
+        const __w32 = ((__iv << 3) | 4) >>> 0;
+        buf[p++] = __w32 & 0xff;
+        buf[p++] = (__w32 >>> 8) & 0xff;
+        buf[p++] = (__w32 >>> 16) & 0xff;
+        buf[p++] = (__w32 >>> 24) & 0xff;
+      } else {
+        buf[p++] = 0;
+        buf[p++] = __iv & 0xff;
+        buf[p++] = (__iv >>> 8) & 0xff;
+        buf[p++] = (__iv >>> 16) & 0xff;
+        buf[p++] = (__iv >>> 24) & 0xff;
+        buf[p++] = 0;
+        buf[p++] = 0;
+        buf[p++] = 0;
+        buf[p++] = 0;
+      }
+    }
+    {
+      const __bt = (msg.implicitFlag ?? msg.implicit_flag) ? 526 : 522;
+      buf[p++] = __bt & 0xff;
+      buf[p++] = (__bt >>> 8) & 0xff;
+    }
+    enc.setPos(p);
     {
       const subVal = msg.child;
       if (subVal !== null && subVal !== undefined) {
-        enc.beginSubMsg(9, minBytesEditions2024Child(subVal, depth + 1, __visiting));
-        encodeEditions2024Child(enc, subVal, options, depth + 1, __visiting);
+        if (visiting !== undefined ? visiting.has(subVal) : enc.hasVisit(subVal))
+          throw new globalThis.Error('omnibuf: cyclic message reference detected during encoding');
+        enc.beginSubMsg(9, minBytesEditions2024Child(subVal, depth + 1, visiting));
+        encodeEditions2024Child(enc, subVal, options, depth + 1, visiting);
         enc.endSubMsg();
       }
     }
+    buf = enc.rawBuf;
+    view = enc.rawView;
+    strWriter = enc.rawStrWriter;
+    p = enc.rawPos;
+    enc.setPos(p);
     {
       const subVal = msg.delimitedChild ?? msg.delimited_child;
       if (subVal !== null && subVal !== undefined) {
-        enc.beginSubMsg(10, minBytesEditions2024Child(subVal, depth + 1, __visiting));
-        encodeEditions2024Child(enc, subVal, options, depth + 1, __visiting);
+        if (visiting !== undefined ? visiting.has(subVal) : enc.hasVisit(subVal))
+          throw new globalThis.Error('omnibuf: cyclic message reference detected during encoding');
+        enc.beginSubMsg(10, minBytesEditions2024Child(subVal, depth + 1, visiting));
+        encodeEditions2024Child(enc, subVal, options, depth + 1, visiting);
         enc.endSubMsg();
       }
     }
+    buf = enc.rawBuf;
+    view = enc.rawView;
+    strWriter = enc.rawStrWriter;
+    p = enc.rawPos;
+    enc.setPos(p);
     if (depth + 1 > $ob.MaxNestingDepth)
       throw new globalThis.Error(
         `omnibuf: encoding nesting depth ${depth + 1} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
       );
     enc.writeSintArr(11, msg.packedVals ?? msg.packed_vals ?? []);
+    buf = enc.rawBuf;
+    view = enc.rawView;
+    strWriter = enc.rawStrWriter;
+    p = enc.rawPos;
+    enc.setPos(p);
     if (depth + 1 > $ob.MaxNestingDepth)
       throw new globalThis.Error(
         `omnibuf: encoding nesting depth ${depth + 1} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`,
       );
     enc.writeSintArr(12, msg.expandedVals ?? msg.expanded_vals ?? []);
+    buf = enc.rawBuf;
+    view = enc.rawView;
+    strWriter = enc.rawStrWriter;
+    p = enc.rawPos;
+    enc.setPos(p);
     {
       if (depth + 1 > $ob.MaxNestingDepth)
         throw new globalThis.Error(
@@ -849,6 +1178,17 @@ export function encodeTestEditions2024(
       }
       enc.endContainer();
     }
+    buf = enc.rawBuf;
+    view = enc.rawView;
+    strWriter = enc.rawStrWriter;
+    p = enc.rawPos;
+    if (p + 11 > buf.length) {
+      enc.setPos(p);
+      enc.ensureCapacity(11);
+      buf = enc.rawBuf;
+      view = enc.rawView;
+      strWriter = enc.rawStrWriter;
+    }
     {
       const __v =
         ((msg as any).choice ?? undefined) &&
@@ -861,7 +1201,35 @@ export function encodeTestEditions2024(
           : (globalThis.Object.getOwnPropertyDescriptor(msg, 'choiceInt')?.value ??
             globalThis.Object.getOwnPropertyDescriptor(msg, 'choice_int')?.value);
       if (__v !== undefined && __v !== null) {
-        enc.writeInt(14, globalThis.Number(__v ?? 0) | 0);
+        {
+          const __si = globalThis.Number(__v ?? 0) | 0;
+          const __iv = ((__si << 1) ^ (__si >> 31)) >>> 0;
+          buf[p++] = 134;
+          buf[p++] = 3;
+          if (__iv <= 127) {
+            buf[p++] = (__iv << 1) | 1;
+          } else if (__iv <= 16383) {
+            const __u16 = (__iv << 2) | 2;
+            buf[p++] = __u16 & 0xff;
+            buf[p++] = (__u16 >>> 8) & 0xff;
+          } else if (__iv <= 536870911) {
+            const __w32 = ((__iv << 3) | 4) >>> 0;
+            buf[p++] = __w32 & 0xff;
+            buf[p++] = (__w32 >>> 8) & 0xff;
+            buf[p++] = (__w32 >>> 16) & 0xff;
+            buf[p++] = (__w32 >>> 24) & 0xff;
+          } else {
+            buf[p++] = 0;
+            buf[p++] = __iv & 0xff;
+            buf[p++] = (__iv >>> 8) & 0xff;
+            buf[p++] = (__iv >>> 16) & 0xff;
+            buf[p++] = (__iv >>> 24) & 0xff;
+            buf[p++] = 0;
+            buf[p++] = 0;
+            buf[p++] = 0;
+            buf[p++] = 0;
+          }
+        }
       }
     }
     {
@@ -876,8 +1244,86 @@ export function encodeTestEditions2024(
           : (globalThis.Object.getOwnPropertyDescriptor(msg, 'choiceText')?.value ??
             globalThis.Object.getOwnPropertyDescriptor(msg, 'choice_text')?.value);
       if (__v !== undefined && __v !== null) {
-        enc.writeString(15, __v ?? '');
+        {
+          const __sn = __v.length;
+          if (__sn === 0) {
+            if (p + 3 > buf.length) {
+              enc.setPos(p);
+              enc.ensureCapacity(3);
+              buf = enc.rawBuf;
+              view = enc.rawView;
+              strWriter = enc.rawStrWriter;
+            }
+            buf[p++] = 234;
+            buf[p++] = 3;
+            buf[p++] = 1;
+          } else if (__sn <= 16) {
+            if (p + 3 + __sn > buf.length) {
+              enc.setPos(p);
+              enc.ensureCapacity(3 + __sn * 3);
+              buf = enc.rawBuf;
+              view = enc.rawView;
+              strWriter = enc.rawStrWriter;
+            }
+            buf[p++] = 234;
+            buf[p++] = 3;
+            const __base = p + 1;
+            let __i = 0;
+            for (; __i < __sn; __i++) {
+              const __c = __v.charCodeAt(__i);
+              if (__c >= 0x80) break;
+              buf[__base + __i] = __c;
+            }
+            if (__i === __sn) {
+              buf[p] = (__sn << 1) | 1;
+              p = __base + __sn;
+            } else {
+              enc.setPos(p);
+              enc.writeRawStringPayload(__v);
+              buf = enc.rawBuf;
+              view = enc.rawView;
+              strWriter = enc.rawStrWriter;
+              p = enc.rawPos;
+            }
+          } else if (__sn <= 42 && strWriter !== null) {
+            if (p + 3 + __sn * 3 > buf.length) {
+              enc.setPos(p);
+              enc.ensureCapacity(3 + __sn * 3);
+              buf = enc.rawBuf;
+              view = enc.rawView;
+              strWriter = enc.rawStrWriter;
+            }
+            buf[p++] = 234;
+            buf[p++] = 3;
+            const __w = strWriter!(__v, p + 1);
+            buf[p] = (__w << 1) | 1;
+            p += 1 + __w;
+          } else {
+            if (p + 2 > buf.length) {
+              enc.setPos(p);
+              enc.ensureCapacity(2);
+              buf = enc.rawBuf;
+              view = enc.rawView;
+              strWriter = enc.rawStrWriter;
+            }
+            buf[p++] = 234;
+            buf[p++] = 3;
+            enc.setPos(p);
+            enc.writeRawStringPayload(__v);
+            buf = enc.rawBuf;
+            view = enc.rawView;
+            strWriter = enc.rawStrWriter;
+            p = enc.rawPos;
+          }
+        }
       }
+    }
+    if (p + 2 > buf.length) {
+      enc.setPos(p);
+      enc.ensureCapacity(2);
+      buf = enc.rawBuf;
+      view = enc.rawView;
+      strWriter = enc.rawStrWriter;
     }
     {
       const __v =
@@ -891,9 +1337,14 @@ export function encodeTestEditions2024(
           : (globalThis.Object.getOwnPropertyDescriptor(msg, 'choiceFlag')?.value ??
             globalThis.Object.getOwnPropertyDescriptor(msg, 'choice_flag')?.value);
       if (__v !== undefined && __v !== null) {
-        enc.writeBool(16, !!__v);
+        {
+          const __bt = __v ? 1038 : 1034;
+          buf[p++] = __bt & 0xff;
+          buf[p++] = (__bt >>> 8) & 0xff;
+        }
       }
     }
+    enc.setPos(p);
     {
       const __v =
         ((msg as any).choice ?? undefined) &&
@@ -909,21 +1360,40 @@ export function encodeTestEditions2024(
         {
           const subVal = __v;
           if (subVal !== null && subVal !== undefined) {
-            enc.beginSubMsg(17, minBytesEditions2024Child(subVal, depth + 1, __visiting));
-            encodeEditions2024Child(enc, subVal, options, depth + 1, __visiting);
+            if (visiting !== undefined ? visiting.has(subVal) : enc.hasVisit(subVal))
+              throw new globalThis.Error(
+                'omnibuf: cyclic message reference detected during encoding',
+              );
+            enc.beginSubMsg(17, minBytesEditions2024Child(subVal, depth + 1, visiting));
+            encodeEditions2024Child(enc, subVal, options, depth + 1, visiting);
             enc.endSubMsg();
           }
         }
       }
     }
-    if (options?.writeUnknownFields && globalThis.Array.isArray((msg as any).$unknown)) {
-      for (const uf of (msg as any).$unknown as $ob.UnknownField[]) {
-        enc.writeTag(uf.no, uf.wireType);
-        enc.writeRaw(uf.data);
+    buf = enc.rawBuf;
+    view = enc.rawView;
+    strWriter = enc.rawStrWriter;
+    p = enc.rawPos;
+    if (__writeUnknown) {
+      const __unk = (msg as any).$unknown;
+      if (__unk !== undefined && globalThis.Array.isArray(__unk)) {
+        enc.setPos(p);
+        for (let __ui = 0; __ui < __unk.length; __ui++) {
+          const __uf = __unk[__ui] as $ob.UnknownField;
+          enc.writeTag(__uf.no, __uf.wireType);
+          enc.writeRaw(__uf.data);
+        }
+        p = enc.rawPos;
       }
     }
+    enc.setPos(p);
   } finally {
-    __visiting.delete(msg);
+    if (visiting !== undefined) {
+      visiting.delete(msg);
+    } else {
+      enc.popVisit();
+    }
   }
 }
 
@@ -1497,7 +1967,11 @@ export function decodeTestEditions2024(
       }
     }
   }
-  if (unknownFields !== null && unknownFields.length > 0 && !('$unknown' in out)) {
+  if (
+    unknownFields !== null &&
+    unknownFields.length > 0 &&
+    (out as any).$unknown !== unknownFields
+  ) {
     globalThis.Object.defineProperty(out, '$unknown', {
       value: unknownFields,
       enumerable: false,
@@ -2474,6 +2948,10 @@ export class OpaqueTestEditions2024 {
               {
                 const subVal = msg.child;
                 if (subVal !== null && subVal !== undefined) {
+                  if (enc.hasVisit(subVal))
+                    throw new globalThis.Error(
+                      'omnibuf: cyclic message reference detected during encoding',
+                    );
                   enc.beginSubMsg(9, minBytesEditions2024Child(subVal, this._depth + 1, undefined));
                   encodeEditions2024Child(enc, subVal, options, this._depth + 1, undefined);
                   enc.endSubMsg();
@@ -2486,6 +2964,10 @@ export class OpaqueTestEditions2024 {
               {
                 const subVal = msg.delimitedChild ?? msg.delimited_child;
                 if (subVal !== null && subVal !== undefined) {
+                  if (enc.hasVisit(subVal))
+                    throw new globalThis.Error(
+                      'omnibuf: cyclic message reference detected during encoding',
+                    );
                   enc.beginSubMsg(
                     10,
                     minBytesEditions2024Child(subVal, this._depth + 1, undefined),
@@ -2611,6 +3093,10 @@ export class OpaqueTestEditions2024 {
                   {
                     const subVal = __v;
                     if (subVal !== null && subVal !== undefined) {
+                      if (enc.hasVisit(subVal))
+                        throw new globalThis.Error(
+                          'omnibuf: cyclic message reference detected during encoding',
+                        );
                       enc.beginSubMsg(
                         17,
                         minBytesEditions2024Child(subVal, this._depth + 1, undefined),

@@ -1,5 +1,5 @@
 {
-  "runtime": "Node.js v26.13.1",
+  "runtime": "Node.js v26.15.1",
   "platform": "darwin",
   "arch": "arm64",
   "cpu": "Apple M1 Pro",
@@ -11,38 +11,38 @@
       "results": [
         {
           "name": "OmniBuf",
-          "nsPerOp": 736,
-          "opsPerSec": 1358132,
+          "nsPerOp": 670,
+          "opsPerSec": 1493409,
           "wireBytes": 366
         },
         {
           "name": "protobufjs",
-          "nsPerOp": 1211,
-          "opsPerSec": 825786,
+          "nsPerOp": 1593,
+          "opsPerSec": 627849,
           "wireBytes": 341
         },
         {
           "name": "@bufbuild/protobuf (protobuf-es)",
-          "nsPerOp": 2159,
-          "opsPerSec": 463090,
+          "nsPerOp": 2800,
+          "opsPerSec": 357178,
           "wireBytes": 341
         },
         {
           "name": "google-protobuf",
-          "nsPerOp": 4210,
-          "opsPerSec": 237533,
+          "nsPerOp": 4154,
+          "opsPerSec": 240703,
           "wireBytes": 341
         },
         {
           "name": "@msgpack/msgpack",
-          "nsPerOp": 3318,
-          "opsPerSec": 301373,
+          "nsPerOp": 4393,
+          "opsPerSec": 227654,
           "wireBytes": 622
         },
         {
           "name": "JSON",
-          "nsPerOp": 1493,
-          "opsPerSec": 669788,
+          "nsPerOp": 1981,
+          "opsPerSec": 504846,
           "wireBytes": 791
         }
       ]
@@ -53,33 +53,33 @@
       "results": [
         {
           "name": "OmniBuf",
-          "nsPerOp": 635,
-          "opsPerSec": 1574693
+          "nsPerOp": 974,
+          "opsPerSec": 1026240
         },
         {
           "name": "protobufjs",
-          "nsPerOp": 1706,
-          "opsPerSec": 586093
+          "nsPerOp": 2220,
+          "opsPerSec": 450422
         },
         {
           "name": "@bufbuild/protobuf (protobuf-es)",
-          "nsPerOp": 3182,
-          "opsPerSec": 314297
+          "nsPerOp": 4128,
+          "opsPerSec": 242238
         },
         {
           "name": "google-protobuf",
-          "nsPerOp": 2649,
-          "opsPerSec": 377475
+          "nsPerOp": 3492,
+          "opsPerSec": 286397
         },
         {
           "name": "@msgpack/msgpack",
-          "nsPerOp": 2629,
-          "opsPerSec": 380434
+          "nsPerOp": 3482,
+          "opsPerSec": 287157
         },
         {
           "name": "JSON",
-          "nsPerOp": 1867,
-          "opsPerSec": 535504
+          "nsPerOp": 2391,
+          "opsPerSec": 418185
         }
       ]
     },
@@ -89,33 +89,33 @@
       "results": [
         {
           "name": "OmniBuf",
-          "nsPerOp": 247,
-          "opsPerSec": 4046221
+          "nsPerOp": 406,
+          "opsPerSec": 2462595
         },
         {
           "name": "protobufjs",
-          "nsPerOp": 1113,
-          "opsPerSec": 898493
+          "nsPerOp": 1442,
+          "opsPerSec": 693603
         },
         {
           "name": "@bufbuild/protobuf (protobuf-es)",
-          "nsPerOp": 3002,
-          "opsPerSec": 333095
+          "nsPerOp": 3876,
+          "opsPerSec": 258007
         },
         {
           "name": "google-protobuf",
-          "nsPerOp": 2544,
-          "opsPerSec": 393057
+          "nsPerOp": 3345,
+          "opsPerSec": 298910
         },
         {
           "name": "@msgpack/msgpack",
-          "nsPerOp": 2559,
-          "opsPerSec": 390758
+          "nsPerOp": 3302,
+          "opsPerSec": 302828
         },
         {
           "name": "JSON",
-          "nsPerOp": 1702,
-          "opsPerSec": 587443
+          "nsPerOp": 2261,
+          "opsPerSec": 442355
         }
       ]
     },
@@ -125,33 +125,33 @@
       "results": [
         {
           "name": "OmniBuf",
-          "nsPerOp": 1150,
-          "opsPerSec": 869476
+          "nsPerOp": 1706,
+          "opsPerSec": 586205
         },
         {
           "name": "protobufjs",
-          "nsPerOp": 3079,
-          "opsPerSec": 324756
+          "nsPerOp": 3954,
+          "opsPerSec": 252888
         },
         {
           "name": "@bufbuild/protobuf (protobuf-es)",
-          "nsPerOp": 5854,
-          "opsPerSec": 170813
+          "nsPerOp": 7078,
+          "opsPerSec": 141279
         },
         {
           "name": "google-protobuf",
-          "nsPerOp": 7020,
-          "opsPerSec": 142444
+          "nsPerOp": 7625,
+          "opsPerSec": 131154
         },
         {
           "name": "@msgpack/msgpack",
-          "nsPerOp": 6285,
-          "opsPerSec": 159106
+          "nsPerOp": 8428,
+          "opsPerSec": 118650
         },
         {
           "name": "JSON",
-          "nsPerOp": 2734,
-          "opsPerSec": 365786
+          "nsPerOp": 3392,
+          "opsPerSec": 294798
         }
       ]
     },
@@ -161,38 +161,38 @@
       "results": [
         {
           "name": "OmniBuf",
-          "nsPerOp": 4031,
-          "opsPerSec": 248052,
+          "nsPerOp": 5184,
+          "opsPerSec": 192914,
           "wireBytes": 39256
         },
         {
           "name": "protobufjs",
-          "nsPerOp": 12879,
-          "opsPerSec": 77644,
+          "nsPerOp": 12814,
+          "opsPerSec": 78042,
           "wireBytes": 39227
         },
         {
           "name": "@bufbuild/protobuf (protobuf-es)",
-          "nsPerOp": 17965,
-          "opsPerSec": 55663,
+          "nsPerOp": 20359,
+          "opsPerSec": 49117,
           "wireBytes": 39227
         },
         {
           "name": "google-protobuf",
-          "nsPerOp": 11496,
-          "opsPerSec": 86983,
+          "nsPerOp": 11619,
+          "opsPerSec": 86069,
           "wireBytes": 39227
         },
         {
           "name": "@msgpack/msgpack",
-          "nsPerOp": 88270,
-          "opsPerSec": 11329,
+          "nsPerOp": 115106,
+          "opsPerSec": 8688,
           "wireBytes": 39504
         },
         {
           "name": "JSON",
-          "nsPerOp": 19248,
-          "opsPerSec": 51954,
+          "nsPerOp": 24681,
+          "opsPerSec": 40516,
           "wireBytes": 39669
         }
       ]
@@ -203,33 +203,33 @@
       "results": [
         {
           "name": "OmniBuf",
-          "nsPerOp": 4802,
-          "opsPerSec": 208265
+          "nsPerOp": 6824,
+          "opsPerSec": 146547
         },
         {
           "name": "protobufjs",
-          "nsPerOp": 18916,
-          "opsPerSec": 52865
+          "nsPerOp": 24846,
+          "opsPerSec": 40249
         },
         {
           "name": "@bufbuild/protobuf (protobuf-es)",
-          "nsPerOp": 26698,
-          "opsPerSec": 37456
+          "nsPerOp": 33368,
+          "opsPerSec": 29969
         },
         {
           "name": "google-protobuf",
-          "nsPerOp": 27120,
-          "opsPerSec": 36873
+          "nsPerOp": 32076,
+          "opsPerSec": 31176
         },
         {
           "name": "@msgpack/msgpack",
-          "nsPerOp": 78831,
-          "opsPerSec": 12685
+          "nsPerOp": 107141,
+          "opsPerSec": 9334
         },
         {
           "name": "JSON",
-          "nsPerOp": 21756,
-          "opsPerSec": 45965
+          "nsPerOp": 27888,
+          "opsPerSec": 35858
         }
       ]
     }

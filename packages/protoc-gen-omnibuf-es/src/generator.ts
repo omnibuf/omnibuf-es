@@ -476,7 +476,11 @@ interface LocalMessageMeta {
   fields: ResolvedField[];
   staticMinBytes: number;
   isLeaf: boolean;
+  allChildrenAreLeaves: boolean;
+  inlineFlatLeaf: boolean;
   needsDataView: boolean;
+  needsEncodeView: boolean;
+  needsStrWriter: boolean;
   smallScalar: {
     typicalMaxBytes: number;
     absMaxBytes: number;
@@ -499,6 +503,8 @@ function computeLocalMessageMeta(fields: ResolvedField[]): LocalMessageMeta {
   let allSmallTags = true;
   let isLeaf = true;
   let needsDataView = false;
+  let needsStrWriter = false;
+  let inlineFlatLeaf = fields.length > 0 && fields.length <= 12;
 
   for (const f of fields) {
     if (
@@ -510,12 +516,17 @@ function computeLocalMessageMeta(fields: ResolvedField[]): LocalMessageMeta {
     if (!f.isMap && (f.type === ProtoScalarType.FLOAT || f.type === ProtoScalarType.DOUBLE)) {
       needsDataView = true;
     }
+    if (!f.isMap && f.type === ProtoScalarType.STRING && f.number <= 1023) {
+      needsStrWriter = true;
+    }
     if (f.isMap || f.repeated || f.oneofLocalName || f.explicitPresence) {
       allSmallScalar = false;
+      inlineFlatLeaf = false;
       continue;
     }
     const tw = tagByteWidth(f.number);
     if (f.number > 7) allSmallTags = false;
+    if (f.number > 1023) inlineFlatLeaf = false;
     switch (f.type) {
       case ProtoScalarType.DOUBLE:
       case ProtoScalarType.FIXED64:
@@ -552,12 +563,17 @@ function computeLocalMessageMeta(fields: ResolvedField[]): LocalMessageMeta {
       case ProtoScalarType.SINT64:
       case ProtoScalarType.UINT64:
       case ProtoScalarType.STRING:
-      case ProtoScalarType.BYTES:
         staticMinBytes += tw + 1;
         allSmallScalar = false;
         break;
+      case ProtoScalarType.BYTES:
+        staticMinBytes += tw + 1;
+        allSmallScalar = false;
+        inlineFlatLeaf = false;
+        break;
       default:
         allSmallScalar = false;
+        inlineFlatLeaf = false;
         break;
     }
   }
@@ -566,12 +582,838 @@ function computeLocalMessageMeta(fields: ResolvedField[]): LocalMessageMeta {
     fields,
     staticMinBytes,
     isLeaf,
+    allChildrenAreLeaves: isLeaf,
+    inlineFlatLeaf: isLeaf && inlineFlatLeaf,
     needsDataView,
+    needsEncodeView: needsDataView,
+    needsStrWriter,
     smallScalar:
       allSmallScalar && absMaxBytes <= 127
         ? { typicalMaxBytes, absMaxBytes, canInlineLoop: allSmallTags }
         : null,
   };
+}
+
+function emitFlatTagCode(fieldNum: number, wireType: number): { bytes: number; code: string } {
+  const tag = fieldNum * 16 + wireType;
+  if (tag <= 127) {
+    return { bytes: 1, code: `buf[p++] = ${(tag << 1) | 1};` };
+  }
+  const u16 = (tag << 2) | 2;
+  return {
+    bytes: 2,
+    code: `buf[p++] = ${u16 & 0xff}; buf[p++] = ${(u16 >>> 8) & 0xff};`,
+  };
+}
+
+function flatScalarMaxBytes(f: ResolvedField): number {
+  if (f.isMap || f.repeated || f.number > 1023) return 0;
+  const tw = f.number <= 7 ? 1 : 2;
+  switch (f.type) {
+    case ProtoScalarType.BOOL:
+      return tw;
+    case ProtoScalarType.FLOAT:
+    case ProtoScalarType.FIXED32:
+    case ProtoScalarType.SFIXED32:
+      return tw + 4;
+    case ProtoScalarType.DOUBLE:
+    case ProtoScalarType.FIXED64:
+    case ProtoScalarType.SFIXED64:
+      return tw + 8;
+    case ProtoScalarType.UINT32:
+    case ProtoScalarType.UINT64:
+    case ProtoScalarType.INT32:
+    case ProtoScalarType.INT64:
+    case ProtoScalarType.SINT32:
+    case ProtoScalarType.SINT64:
+    case ProtoScalarType.ENUM:
+      return tw + 9;
+    default:
+      return 0;
+  }
+}
+
+function emitFlatScalarWrite(
+  f: ResolvedField,
+  valExpr: string,
+  indent: string,
+  hasView: boolean,
+  hasStrWriter: boolean,
+): string {
+  const num = f.number;
+  const refresh =
+    (hasView ? ' view = enc.rawView;' : '') +
+    (hasStrWriter ? ' strWriter = enc.rawStrWriter;' : '');
+  switch (f.type) {
+    case ProtoScalarType.BOOL: {
+      const fTag = (num << 4) | 2;
+      const tTag = (num << 4) | 3;
+      if (tTag <= 127) {
+        return `${indent}buf[p++] = ${valExpr} ? ${(tTag << 1) | 1} : ${(fTag << 1) | 1};`;
+      }
+      const fu16 = (fTag << 2) | 2;
+      const tu16 = (tTag << 2) | 2;
+      return `${indent}{ const __bt = ${valExpr} ? ${tu16} : ${fu16}; buf[p++] = __bt & 0xff; buf[p++] = (__bt >>> 8) & 0xff; }`;
+    }
+    case ProtoScalarType.UINT32: {
+      const tag = emitFlatTagCode(num, 0);
+      return [
+        `${indent}{`,
+        `${indent}  const __iv = globalThis.Number(${valExpr} ?? 0) >>> 0;`,
+        `${indent}  ${tag.code}`,
+        `${indent}  if (__iv <= 127) {`,
+        `${indent}    buf[p++] = (__iv << 1) | 1;`,
+        `${indent}  } else if (__iv <= 16383) {`,
+        `${indent}    const __u16 = (__iv << 2) | 2;`,
+        `${indent}    buf[p++] = __u16 & 0xff;`,
+        `${indent}    buf[p++] = (__u16 >>> 8) & 0xff;`,
+        `${indent}  } else if (__iv <= 536870911) {`,
+        `${indent}    const __w32 = ((__iv << 3) | 4) >>> 0;`,
+        `${indent}    buf[p++] = __w32 & 0xff;`,
+        `${indent}    buf[p++] = (__w32 >>> 8) & 0xff;`,
+        `${indent}    buf[p++] = (__w32 >>> 16) & 0xff;`,
+        `${indent}    buf[p++] = (__w32 >>> 24) & 0xff;`,
+        `${indent}  } else {`,
+        `${indent}    buf[p++] = 0;`,
+        `${indent}    buf[p++] = __iv & 0xff;`,
+        `${indent}    buf[p++] = (__iv >>> 8) & 0xff;`,
+        `${indent}    buf[p++] = (__iv >>> 16) & 0xff;`,
+        `${indent}    buf[p++] = (__iv >>> 24) & 0xff;`,
+        `${indent}    buf[p++] = 0; buf[p++] = 0; buf[p++] = 0; buf[p++] = 0;`,
+        `${indent}  }`,
+        `${indent}}`,
+      ].join('\n');
+    }
+    case ProtoScalarType.UINT64: {
+      const tag = emitFlatTagCode(num, 0);
+      return [
+        `${indent}{`,
+        `${indent}  const __v64 = ${valExpr} ?? 0;`,
+        `${indent}  ${tag.code}`,
+        `${indent}  if (typeof __v64 === 'number' && __v64 >= 0 && __v64 <= 9007199254740991) {`,
+        `${indent}    if (__v64 <= 536870911) {`,
+        `${indent}      const __iv = __v64 >>> 0;`,
+        `${indent}      if (__iv <= 127) {`,
+        `${indent}        buf[p++] = (__iv << 1) | 1;`,
+        `${indent}      } else if (__iv <= 16383) {`,
+        `${indent}        const __u16 = (__iv << 2) | 2;`,
+        `${indent}        buf[p++] = __u16 & 0xff;`,
+        `${indent}        buf[p++] = (__u16 >>> 8) & 0xff;`,
+        `${indent}      } else {`,
+        `${indent}        const __w32 = ((__iv << 3) | 4) >>> 0;`,
+        `${indent}        buf[p++] = __w32 & 0xff;`,
+        `${indent}        buf[p++] = (__w32 >>> 8) & 0xff;`,
+        `${indent}        buf[p++] = (__w32 >>> 16) & 0xff;`,
+        `${indent}        buf[p++] = (__w32 >>> 24) & 0xff;`,
+        `${indent}      }`,
+        `${indent}    } else {`,
+        `${indent}      const __lo = __v64 >>> 0;`,
+        `${indent}      const __hi = globalThis.Math.floor(__v64 / 0x100000000) >>> 0;`,
+        `${indent}      buf[p++] = 0;`,
+        `${indent}      buf[p++] = __lo & 0xff;`,
+        `${indent}      buf[p++] = (__lo >>> 8) & 0xff;`,
+        `${indent}      buf[p++] = (__lo >>> 16) & 0xff;`,
+        `${indent}      buf[p++] = (__lo >>> 24) & 0xff;`,
+        `${indent}      buf[p++] = __hi & 0xff;`,
+        `${indent}      buf[p++] = (__hi >>> 8) & 0xff;`,
+        `${indent}      buf[p++] = (__hi >>> 16) & 0xff;`,
+        `${indent}      buf[p++] = (__hi >>> 24) & 0xff;`,
+        `${indent}    }`,
+        `${indent}  } else {`,
+        `${indent}    p = $ob.writeVarintAt(buf, p, __v64 as any);`,
+        `${indent}  }`,
+        `${indent}}`,
+      ].join('\n');
+    }
+    case ProtoScalarType.INT32:
+    case ProtoScalarType.SINT32:
+    case ProtoScalarType.ENUM: {
+      const tag = emitFlatTagCode(num, 1);
+      return [
+        `${indent}{`,
+        `${indent}  const __si = globalThis.Number(${valExpr} ?? 0) | 0;`,
+        `${indent}  const __iv = ((__si << 1) ^ (__si >> 31)) >>> 0;`,
+        `${indent}  ${tag.code}`,
+        `${indent}  if (__iv <= 127) {`,
+        `${indent}    buf[p++] = (__iv << 1) | 1;`,
+        `${indent}  } else if (__iv <= 16383) {`,
+        `${indent}    const __u16 = (__iv << 2) | 2;`,
+        `${indent}    buf[p++] = __u16 & 0xff;`,
+        `${indent}    buf[p++] = (__u16 >>> 8) & 0xff;`,
+        `${indent}  } else if (__iv <= 536870911) {`,
+        `${indent}    const __w32 = ((__iv << 3) | 4) >>> 0;`,
+        `${indent}    buf[p++] = __w32 & 0xff;`,
+        `${indent}    buf[p++] = (__w32 >>> 8) & 0xff;`,
+        `${indent}    buf[p++] = (__w32 >>> 16) & 0xff;`,
+        `${indent}    buf[p++] = (__w32 >>> 24) & 0xff;`,
+        `${indent}  } else {`,
+        `${indent}    buf[p++] = 0;`,
+        `${indent}    buf[p++] = __iv & 0xff;`,
+        `${indent}    buf[p++] = (__iv >>> 8) & 0xff;`,
+        `${indent}    buf[p++] = (__iv >>> 16) & 0xff;`,
+        `${indent}    buf[p++] = (__iv >>> 24) & 0xff;`,
+        `${indent}    buf[p++] = 0; buf[p++] = 0; buf[p++] = 0; buf[p++] = 0;`,
+        `${indent}  }`,
+        `${indent}}`,
+      ].join('\n');
+    }
+    case ProtoScalarType.INT64:
+    case ProtoScalarType.SINT64: {
+      const tag = emitFlatTagCode(num, 1);
+      return [
+        `${indent}{`,
+        `${indent}  const __v64 = ${valExpr} ?? 0;`,
+        `${indent}  ${tag.code}`,
+        `${indent}  if (typeof __v64 === 'number' && __v64 >= -4503599627370496 && __v64 <= 4503599627370495) {`,
+        `${indent}    const __t = globalThis.Math.trunc(__v64);`,
+        `${indent}    if (__t >= -268435456 && __t <= 268435455) {`,
+        `${indent}      const __si = __t | 0;`,
+        `${indent}      const __iv = ((__si << 1) ^ (__si >> 31)) >>> 0;`,
+        `${indent}      if (__iv <= 127) {`,
+        `${indent}        buf[p++] = (__iv << 1) | 1;`,
+        `${indent}      } else if (__iv <= 16383) {`,
+        `${indent}        const __u16 = (__iv << 2) | 2;`,
+        `${indent}        buf[p++] = __u16 & 0xff;`,
+        `${indent}        buf[p++] = (__u16 >>> 8) & 0xff;`,
+        `${indent}      } else {`,
+        `${indent}        const __w32 = ((__iv << 3) | 4) >>> 0;`,
+        `${indent}        buf[p++] = __w32 & 0xff;`,
+        `${indent}        buf[p++] = (__w32 >>> 8) & 0xff;`,
+        `${indent}        buf[p++] = (__w32 >>> 16) & 0xff;`,
+        `${indent}        buf[p++] = (__w32 >>> 24) & 0xff;`,
+        `${indent}      }`,
+        `${indent}    } else {`,
+        `${indent}      const __zz = __t >= 0 ? __t * 2 : -__t * 2 - 1;`,
+        `${indent}      const __lo = __zz >>> 0;`,
+        `${indent}      const __hi = globalThis.Math.floor(__zz / 0x100000000) >>> 0;`,
+        `${indent}      buf[p++] = 0;`,
+        `${indent}      buf[p++] = __lo & 0xff;`,
+        `${indent}      buf[p++] = (__lo >>> 8) & 0xff;`,
+        `${indent}      buf[p++] = (__lo >>> 16) & 0xff;`,
+        `${indent}      buf[p++] = (__lo >>> 24) & 0xff;`,
+        `${indent}      buf[p++] = __hi & 0xff;`,
+        `${indent}      buf[p++] = (__hi >>> 8) & 0xff;`,
+        `${indent}      buf[p++] = (__hi >>> 16) & 0xff;`,
+        `${indent}      buf[p++] = (__hi >>> 24) & 0xff;`,
+        `${indent}    }`,
+        `${indent}  } else {`,
+        `${indent}    p = $ob.writeVarintAt(buf, p, $ob.encodeZigZagNumber(__v64 as any));`,
+        `${indent}  }`,
+        `${indent}}`,
+      ].join('\n');
+    }
+    case ProtoScalarType.FLOAT: {
+      const tag = emitFlatTagCode(num, 8);
+      return [
+        `${indent}${tag.code}`,
+        `${indent}view.setFloat32(p, ${valExpr} ?? 0, true);`,
+        `${indent}p += 4;`,
+      ].join('\n');
+    }
+    case ProtoScalarType.DOUBLE: {
+      const tag = emitFlatTagCode(num, 9);
+      return [
+        `${indent}${tag.code}`,
+        `${indent}view.setFloat64(p, ${valExpr} ?? 0, true);`,
+        `${indent}p += 8;`,
+      ].join('\n');
+    }
+    case ProtoScalarType.FIXED32: {
+      const tag = emitFlatTagCode(num, 4);
+      return [
+        `${indent}{`,
+        `${indent}  const __u = globalThis.Number(${valExpr} ?? 0) >>> 0;`,
+        `${indent}  ${tag.code}`,
+        `${indent}  buf[p++] = __u & 0xff;`,
+        `${indent}  buf[p++] = (__u >>> 8) & 0xff;`,
+        `${indent}  buf[p++] = (__u >>> 16) & 0xff;`,
+        `${indent}  buf[p++] = (__u >>> 24) & 0xff;`,
+        `${indent}}`,
+      ].join('\n');
+    }
+    case ProtoScalarType.SFIXED32: {
+      const tag = emitFlatTagCode(num, 6);
+      return [
+        `${indent}{`,
+        `${indent}  const __u = (globalThis.Number(${valExpr} ?? 0) | 0) >>> 0;`,
+        `${indent}  ${tag.code}`,
+        `${indent}  buf[p++] = __u & 0xff;`,
+        `${indent}  buf[p++] = (__u >>> 8) & 0xff;`,
+        `${indent}  buf[p++] = (__u >>> 16) & 0xff;`,
+        `${indent}  buf[p++] = (__u >>> 24) & 0xff;`,
+        `${indent}}`,
+      ].join('\n');
+    }
+    case ProtoScalarType.FIXED64: {
+      const tag = emitFlatTagCode(num, 5);
+      return [
+        `${indent}{`,
+        `${indent}  const __v64 = ${valExpr} ?? 0;`,
+        `${indent}  ${tag.code}`,
+        `${indent}  if (typeof __v64 === 'number' && __v64 >= 0 && __v64 <= 9007199254740991) {`,
+        `${indent}    const __t = globalThis.Math.trunc(__v64);`,
+        `${indent}    const __lo = __t >>> 0;`,
+        `${indent}    const __hi = globalThis.Math.floor(__t / 0x100000000) >>> 0;`,
+        `${indent}    buf[p++] = __lo & 0xff; buf[p++] = (__lo >>> 8) & 0xff; buf[p++] = (__lo >>> 16) & 0xff; buf[p++] = (__lo >>> 24) & 0xff;`,
+        `${indent}    buf[p++] = __hi & 0xff; buf[p++] = (__hi >>> 8) & 0xff; buf[p++] = (__hi >>> 16) & 0xff; buf[p++] = (__hi >>> 24) & 0xff;`,
+        `${indent}  } else {`,
+        `${indent}    enc.setPos(p); enc.writeRawFixed64(__v64 as any); buf = enc.rawBuf;${refresh} p = enc.rawPos;`,
+        `${indent}  }`,
+        `${indent}}`,
+      ].join('\n');
+    }
+    case ProtoScalarType.SFIXED64: {
+      const tag = emitFlatTagCode(num, 7);
+      return [
+        `${indent}{`,
+        `${indent}  const __v64 = ${valExpr} ?? 0;`,
+        `${indent}  ${tag.code}`,
+        `${indent}  if (typeof __v64 === 'number' && __v64 >= -9007199254740991 && __v64 <= 9007199254740991) {`,
+        `${indent}    const __t = globalThis.Math.trunc(__v64);`,
+        `${indent}    const __lo = __t >>> 0;`,
+        `${indent}    const __hi = globalThis.Math.floor(__t / 0x100000000) | 0;`,
+        `${indent}    buf[p++] = __lo & 0xff; buf[p++] = (__lo >>> 8) & 0xff; buf[p++] = (__lo >>> 16) & 0xff; buf[p++] = (__lo >>> 24) & 0xff;`,
+        `${indent}    buf[p++] = __hi & 0xff; buf[p++] = (__hi >>> 8) & 0xff; buf[p++] = (__hi >>> 16) & 0xff; buf[p++] = (__hi >>> 24) & 0xff;`,
+        `${indent}  } else {`,
+        `${indent}    enc.setPos(p); enc.writeRawFixed64(__v64 as any); buf = enc.rawBuf;${refresh} p = enc.rawPos;`,
+        `${indent}  }`,
+        `${indent}}`,
+      ].join('\n');
+    }
+    default:
+      return '';
+  }
+}
+
+function emitFlatStringWrite(
+  fieldNum: number,
+  strExpr: string,
+  indent: string,
+  hasView: boolean,
+  hasStrWriter: boolean,
+  alreadyLocalVar = false,
+): string {
+  const tag = emitFlatTagCode(fieldNum, 10);
+  const refresh =
+    (hasView ? ' view = enc.rawView;' : '') +
+    (hasStrWriter ? ' strWriter = enc.rawStrWriter;' : '');
+  const sVar = alreadyLocalVar ? strExpr : '__s';
+  const bindLine = alreadyLocalVar ? [] : [`${indent}  const __s = ${strExpr};`];
+  return [
+    `${indent}{`,
+    ...bindLine,
+    `${indent}  const __sn = ${sVar}.length;`,
+    `${indent}  if (__sn === 0) {`,
+    `${indent}    if (p + ${tag.bytes + 1} > buf.length) { enc.setPos(p); enc.ensureCapacity(${tag.bytes + 1}); buf = enc.rawBuf;${refresh} }`,
+    `${indent}    ${tag.code}`,
+    `${indent}    buf[p++] = 1;`,
+    `${indent}  } else if (__sn <= 16) {`,
+    `${indent}    if (p + ${tag.bytes + 1} + __sn > buf.length) { enc.setPos(p); enc.ensureCapacity(${tag.bytes + 1} + __sn * 3); buf = enc.rawBuf;${refresh} }`,
+    `${indent}    ${tag.code}`,
+    `${indent}    const __base = p + 1;`,
+    `${indent}    let __i = 0;`,
+    `${indent}    for (; __i < __sn; __i++) {`,
+    `${indent}      const __c = ${sVar}.charCodeAt(__i);`,
+    `${indent}      if (__c >= 0x80) break;`,
+    `${indent}      buf[__base + __i] = __c;`,
+    `${indent}    }`,
+    `${indent}    if (__i === __sn) {`,
+    `${indent}      buf[p] = (__sn << 1) | 1;`,
+    `${indent}      p = __base + __sn;`,
+    `${indent}    } else {`,
+    `${indent}      enc.setPos(p);`,
+    `${indent}      enc.writeRawStringPayload(${sVar});`,
+    `${indent}      buf = enc.rawBuf;${refresh}`,
+    `${indent}      p = enc.rawPos;`,
+    `${indent}    }`,
+    ...(hasStrWriter
+      ? [
+          `${indent}  } else if (__sn <= 42 && strWriter !== null) {`,
+          `${indent}    if (p + ${tag.bytes + 1} + __sn * 3 > buf.length) { enc.setPos(p); enc.ensureCapacity(${tag.bytes + 1} + __sn * 3); buf = enc.rawBuf;${refresh} }`,
+          `${indent}    ${tag.code}`,
+          `${indent}    const __w = strWriter!(${sVar}, p + 1);`,
+          `${indent}    buf[p] = (__w << 1) | 1;`,
+          `${indent}    p += 1 + __w;`,
+        ]
+      : []),
+    `${indent}  } else {`,
+    `${indent}    if (p + ${tag.bytes} > buf.length) { enc.setPos(p); enc.ensureCapacity(${tag.bytes}); buf = enc.rawBuf;${refresh} }`,
+    `${indent}    ${tag.code}`,
+    `${indent}    enc.setPos(p);`,
+    `${indent}    enc.writeRawStringPayload(${sVar});`,
+    `${indent}    buf = enc.rawBuf;${refresh}`,
+    `${indent}    p = enc.rawPos;`,
+    `${indent}  }`,
+    `${indent}}`,
+  ].join('\n');
+}
+
+function emitInlineFlatLeafBody(
+  subMeta: LocalMessageMeta,
+  objVar: string,
+  preloadedStrings: Map<number, string>,
+  indent: string,
+  hasView: boolean,
+  hasStrWriter: boolean,
+): string {
+  const out: string[] = [];
+  const refresh =
+    (hasView ? ' view = enc.rawView;' : '') +
+    (hasStrWriter ? ' strWriter = enc.rawStrWriter;' : '');
+  const fields = subMeta.fields;
+  let i = 0;
+  while (i < fields.length) {
+    const f = fields[i]!;
+    const maxB = flatScalarMaxBytes(f);
+    if (maxB > 0) {
+      let runMax = maxB;
+      let j = i + 1;
+      while (j < fields.length) {
+        const mb = flatScalarMaxBytes(fields[j]!);
+        if (mb === 0) break;
+        runMax += mb;
+        j++;
+      }
+      out.push(
+        `${indent}if (p + ${runMax} > buf.length) { enc.setPos(p); enc.ensureCapacity(${runMax}); buf = enc.rawBuf;${refresh} }`,
+      );
+      for (let k = i; k < j; k++) {
+        const sf = fields[k]!;
+        out.push(
+          emitFlatScalarWrite(sf, emitFieldValueAccess(sf, objVar), indent, hasView, hasStrWriter),
+        );
+      }
+      i = j;
+      continue;
+    }
+    if (f.type === ProtoScalarType.STRING) {
+      const preVar = preloadedStrings.get(f.number);
+      if (preVar !== undefined) {
+        out.push(emitFlatStringWrite(f.number, preVar, indent, hasView, hasStrWriter, true));
+      } else {
+        out.push(
+          emitFlatStringWrite(
+            f.number,
+            `${emitFieldValueAccess(f, objVar)} ?? ''`,
+            indent,
+            hasView,
+            hasStrWriter,
+            false,
+          ),
+        );
+      }
+    }
+    i++;
+  }
+  out.push(
+    `${indent}if (__writeUnknown) {`,
+    `${indent}  const __unk = (${objVar} as any).$unknown;`,
+    `${indent}  if (__unk !== undefined && globalThis.Array.isArray(__unk)) {`,
+    `${indent}    enc.setPos(p);`,
+    `${indent}    for (let __ui = 0; __ui < __unk.length; __ui++) {`,
+    `${indent}      const __uf = __unk[__ui] as $ob.UnknownField;`,
+    `${indent}      enc.writeTag(__uf.no, __uf.wireType);`,
+    `${indent}      enc.writeRaw(__uf.data);`,
+    `${indent}    }`,
+    `${indent}    buf = enc.rawBuf;${refresh}`,
+    `${indent}    p = enc.rawPos;`,
+    `${indent}  }`,
+    `${indent}}`,
+  );
+  return out.join('\n');
+}
+
+function emitFlatEncodeFields(
+  fields: ResolvedField[],
+  msgMeta: LocalMessageMeta,
+  localMeta: Map<string, LocalMessageMeta>,
+  indent: string,
+  hasView: boolean,
+  hasStrWriter: boolean,
+): string {
+  const out: string[] = [];
+  const refresh =
+    (hasView ? ' view = enc.rawView;' : '') +
+    (hasStrWriter ? ' strWriter = enc.rawStrWriter;' : '');
+  const allChildrenAreLeaves = msgMeta.allChildrenAreLeaves;
+
+  const emitChildCycleCheck = (childExpr: string, ci: string): string => {
+    if (allChildrenAreLeaves) {
+      return `${ci}if ((${childExpr} as unknown) === (msg as unknown) || (depth > 0 && (visiting !== undefined ? visiting.has(${childExpr}) : enc.hasVisit(${childExpr})))) throw new globalThis.Error('omnibuf: cyclic message reference detected during encoding');`;
+    }
+    return `${ci}if (visiting !== undefined ? visiting.has(${childExpr}) : enc.hasVisit(${childExpr})) throw new globalThis.Error('omnibuf: cyclic message reference detected during encoding');`;
+  };
+
+  let idx = 0;
+  while (idx < fields.length) {
+    const f = fields[idx]!;
+    const maxB = flatScalarMaxBytes(f);
+    if (maxB > 0) {
+      let runMax = maxB;
+      let j = idx + 1;
+      while (j < fields.length) {
+        const mb = flatScalarMaxBytes(fields[j]!);
+        if (mb === 0) break;
+        runMax += mb;
+        j++;
+      }
+      out.push(
+        `${indent}if (p + ${runMax} > buf.length) { enc.setPos(p); enc.ensureCapacity(${runMax}); buf = enc.rawBuf;${refresh} }`,
+      );
+      for (let k = idx; k < j; k++) {
+        const sf = fields[k]!;
+        const rawAccess = emitFieldValueAccess(sf, 'msg');
+        if (sf.oneofLocalName || sf.explicitPresence) {
+          out.push(
+            `${indent}{`,
+            `${indent}  const __v = ${rawAccess};`,
+            `${indent}  if (__v !== undefined && __v !== null) {`,
+            emitFlatScalarWrite(sf, '__v', `${indent}    `, hasView, hasStrWriter),
+            `${indent}  }`,
+            `${indent}}`,
+          );
+        } else {
+          out.push(emitFlatScalarWrite(sf, rawAccess, indent, hasView, hasStrWriter));
+        }
+      }
+      idx = j;
+      continue;
+    }
+
+    const rawAccess = emitFieldValueAccess(f, 'msg');
+
+    // Flat STRING field (plain, optional, or oneof)
+    if (!f.isMap && !f.repeated && f.type === ProtoScalarType.STRING && f.number <= 1023) {
+      if (f.oneofLocalName || f.explicitPresence) {
+        out.push(
+          `${indent}{`,
+          `${indent}  const __v = ${rawAccess};`,
+          `${indent}  if (__v !== undefined && __v !== null) {`,
+          emitFlatStringWrite(f.number, '__v', `${indent}    `, hasView, hasStrWriter, true),
+          `${indent}  }`,
+          `${indent}}`,
+        );
+      } else {
+        out.push(
+          emitFlatStringWrite(f.number, `${rawAccess} ?? ''`, indent, hasView, hasStrWriter, false),
+        );
+      }
+      idx++;
+      continue;
+    }
+
+    // Flat repeated STRING fast path
+    if (!f.isMap && f.repeated && f.type === ProtoScalarType.STRING && f.number <= 1023) {
+      const tag = emitFlatTagCode(f.number, 13);
+      out.push(
+        `${indent}{`,
+        `${indent}  if (depth + 1 > $ob.MaxNestingDepth) throw new globalThis.Error(\`omnibuf: encoding nesting depth \${depth + 1} exceeds MaxNestingDepth (\${$ob.MaxNestingDepth})\`);`,
+        `${indent}  const __arr = ${rawAccess} ?? [];`,
+        `${indent}  const __cnt = __arr.length;`,
+        `${indent}  if (__cnt <= 127) {`,
+        `${indent}    let __useFast = true;`,
+        `${indent}    if (__cnt > 16) {`,
+        `${indent}      let __minB = 2 + __cnt;`,
+        `${indent}      for (let __i = 0; __i < __cnt; __i++) { __minB += __arr[__i]!.length; if (__minB > 16383) { __useFast = false; break; } }`,
+        `${indent}    }`,
+        `${indent}    if (__useFast) {`,
+        `${indent}      if (p + ${tag.bytes + 4} > buf.length) { enc.setPos(p); enc.ensureCapacity(${tag.bytes + 4}); buf = enc.rawBuf;${refresh} }`,
+        `${indent}      ${tag.code}`,
+        `${indent}      const __lp = p;`,
+        `${indent}      p += 2;`,
+        `${indent}      buf[p++] = 10;`,
+        `${indent}      buf[p++] = (__cnt << 1) | 1;`,
+        `${indent}      for (let __i = 0; __i < __cnt; __i++) {`,
+        `${indent}        const __s = __arr[__i]!;`,
+        `${indent}        const __sn = __s.length;`,
+        `${indent}        if (__sn === 0) {`,
+        `${indent}          if (p >= buf.length) { enc.setPos(p); enc.ensureCapacity(1); buf = enc.rawBuf;${refresh} }`,
+        `${indent}          buf[p++] = 1;`,
+        `${indent}        } else if (__sn <= 16) {`,
+        `${indent}          if (p + 1 + __sn > buf.length) { enc.setPos(p); enc.ensureCapacity(1 + __sn * 3); buf = enc.rawBuf;${refresh} }`,
+        `${indent}          const __base = p + 1;`,
+        `${indent}          let __j = 0;`,
+        `${indent}          for (; __j < __sn; __j++) { const __c = __s.charCodeAt(__j); if (__c >= 0x80) break; buf[__base + __j] = __c; }`,
+        `${indent}          if (__j === __sn) {`,
+        `${indent}            buf[p] = (__sn << 1) | 1;`,
+        `${indent}            p = __base + __sn;`,
+        `${indent}          } else {`,
+        `${indent}            enc.setPos(p); enc.writeRawStringPayload(__s); buf = enc.rawBuf;${refresh} p = enc.rawPos;`,
+        `${indent}          }`,
+        ...(hasStrWriter
+          ? [
+              `${indent}        } else if (__sn <= 42 && strWriter !== null) {`,
+              `${indent}          if (p + 1 + __sn * 3 > buf.length) { enc.setPos(p); enc.ensureCapacity(1 + __sn * 3); buf = enc.rawBuf;${refresh} }`,
+              `${indent}          const __w = strWriter!(__s, p + 1);`,
+              `${indent}          buf[p] = (__w << 1) | 1;`,
+              `${indent}          p += 1 + __w;`,
+            ]
+          : []),
+        `${indent}        } else {`,
+        `${indent}          enc.setPos(p); enc.writeRawStringPayload(__s); buf = enc.rawBuf;${refresh} p = enc.rawPos;`,
+        `${indent}        }`,
+        `${indent}      }`,
+        `${indent}      const __sl = p - __lp - 2;`,
+        `${indent}      if (__sl <= 16383) {`,
+        `${indent}        const __u16 = (__sl << 2) | 2;`,
+        `${indent}        buf[__lp] = __u16 & 0xff;`,
+        `${indent}        buf[__lp + 1] = (__u16 >>> 8) & 0xff;`,
+        `${indent}      } else {`,
+        `${indent}        enc.setPos(p); enc.patchContainerLen(__lp, 2); buf = enc.rawBuf;${refresh} p = enc.rawPos;`,
+        `${indent}      }`,
+        `${indent}    } else {`,
+        `${indent}      enc.setPos(p); enc.writeStringArr(${f.number}, __arr); buf = enc.rawBuf;${refresh} p = enc.rawPos;`,
+        `${indent}    }`,
+        `${indent}  } else {`,
+        `${indent}    enc.setPos(p); enc.writeStringArr(${f.number}, __arr); buf = enc.rawBuf;${refresh} p = enc.rawPos;`,
+        `${indent}  }`,
+        `${indent}}`,
+      );
+      idx++;
+      continue;
+    }
+
+    // Flat repeated UINT32 fast path
+    if (!f.isMap && f.repeated && f.type === ProtoScalarType.UINT32 && f.number <= 1023) {
+      const tag = emitFlatTagCode(f.number, 13);
+      out.push(
+        `${indent}{`,
+        `${indent}  if (depth + 1 > $ob.MaxNestingDepth) throw new globalThis.Error(\`omnibuf: encoding nesting depth \${depth + 1} exceeds MaxNestingDepth (\${$ob.MaxNestingDepth})\`);`,
+        `${indent}  const __arr = ${rawAccess} ?? [];`,
+        `${indent}  const __cnt = __arr.length;`,
+        `${indent}  if (__cnt <= 127) {`,
+        `${indent}    const __maxB = ${tag.bytes + 4} + __cnt * 9;`,
+        `${indent}    if (p + __maxB > buf.length) { enc.setPos(p); enc.ensureCapacity(__maxB); buf = enc.rawBuf;${refresh} }`,
+        `${indent}    ${tag.code}`,
+        `${indent}    const __lp = p;`,
+        `${indent}    p += 2;`,
+        `${indent}    buf[p++] = 0;`,
+        `${indent}    buf[p++] = (__cnt << 1) | 1;`,
+        `${indent}    for (let __i = 0; __i < __cnt; __i++) {`,
+        `${indent}      const __iv = __arr[__i]! >>> 0;`,
+        `${indent}      if (__iv <= 127) {`,
+        `${indent}        buf[p++] = (__iv << 1) | 1;`,
+        `${indent}      } else if (__iv <= 16383) {`,
+        `${indent}        const __u16 = (__iv << 2) | 2;`,
+        `${indent}        buf[p++] = __u16 & 0xff; buf[p++] = (__u16 >>> 8) & 0xff;`,
+        `${indent}      } else if (__iv <= 536870911) {`,
+        `${indent}        const __w32 = ((__iv << 3) | 4) >>> 0;`,
+        `${indent}        buf[p++] = __w32 & 0xff; buf[p++] = (__w32 >>> 8) & 0xff; buf[p++] = (__w32 >>> 16) & 0xff; buf[p++] = (__w32 >>> 24) & 0xff;`,
+        `${indent}      } else {`,
+        `${indent}        buf[p++] = 0; buf[p++] = __iv & 0xff; buf[p++] = (__iv >>> 8) & 0xff; buf[p++] = (__iv >>> 16) & 0xff; buf[p++] = (__iv >>> 24) & 0xff; buf[p++] = 0; buf[p++] = 0; buf[p++] = 0; buf[p++] = 0;`,
+        `${indent}      }`,
+        `${indent}    }`,
+        `${indent}    const __u16 = ((p - __lp - 2) << 2) | 2;`,
+        `${indent}    buf[__lp] = __u16 & 0xff;`,
+        `${indent}    buf[__lp + 1] = (__u16 >>> 8) & 0xff;`,
+        `${indent}  } else {`,
+        `${indent}    enc.setPos(p); enc.writeUint32Arr(${f.number}, __arr); buf = enc.rawBuf;${refresh} p = enc.rawPos;`,
+        `${indent}  }`,
+        `${indent}}`,
+      );
+      idx++;
+      continue;
+    }
+
+    // Flat singular inlineFlatLeaf MESSAGE (plain or oneof)
+    if (
+      !f.isMap &&
+      !f.repeated &&
+      f.type === ProtoScalarType.MESSAGE &&
+      f.number <= 1023 &&
+      f.subMsgSymbol &&
+      localMeta.get(f.subMsgSymbol)?.inlineFlatLeaf
+    ) {
+      const subMeta = localMeta.get(f.subMsgSymbol)!;
+      const tag = emitFlatTagCode(f.number, 12);
+      const strFields = subMeta.fields.filter((sf) => sf.type === ProtoScalarType.STRING);
+      const preloaded = new Map<number, string>();
+      const preloadLines: string[] = [];
+      const lenTerms: string[] = [String(subMeta.staticMinBytes)];
+      strFields.forEach((sf, si) => {
+        const vn = `__ls${si}`;
+        preloaded.set(sf.number, vn);
+        preloadLines.push(
+          `${indent}    const ${vn} = (${emitFieldValueAccess(sf, '__subVal')} ?? '') as string;`,
+        );
+        lenTerms.push(`${vn}.length`);
+      });
+      const inlineBody = emitInlineFlatLeafBody(
+        subMeta,
+        '__subVal',
+        preloaded,
+        `${indent}    `,
+        hasView,
+        hasStrWriter,
+      );
+      out.push(
+        `${indent}{`,
+        `${indent}  const __subVal = ${rawAccess};`,
+        `${indent}  if (__subVal !== null && __subVal !== undefined) {`,
+        `${indent}    if (depth + 1 > $ob.MaxNestingDepth) throw new globalThis.Error(\`omnibuf: encoding nesting depth \${depth + 1} exceeds MaxNestingDepth (\${$ob.MaxNestingDepth})\`);`,
+        emitChildCycleCheck('__subVal', `${indent}    `),
+        ...preloadLines,
+        `${indent}    const __minSub = ${lenTerms.join(' + ')};`,
+        `${indent}    const __subRes: 2 | 4 = __minSub > 16383 ? 4 : 2;`,
+        `${indent}    const __need = __subRes === 4 ? ${tag.bytes + 4} + __minSub + 64 : ${tag.bytes + 2};`,
+        `${indent}    if (p + __need > buf.length) { enc.setPos(p); enc.ensureCapacity(__need); buf = enc.rawBuf;${refresh} }`,
+        `${indent}    ${tag.code}`,
+        `${indent}    const __lp = p;`,
+        `${indent}    p += __subRes;`,
+        inlineBody,
+        `${indent}    const __sl = p - __lp - __subRes;`,
+        `${indent}    if (__subRes === 2) {`,
+        `${indent}      if (__sl <= 16383) {`,
+        `${indent}        const __u16 = (__sl << 2) | 2;`,
+        `${indent}        buf[__lp] = __u16 & 0xff;`,
+        `${indent}        buf[__lp + 1] = (__u16 >>> 8) & 0xff;`,
+        `${indent}      } else {`,
+        `${indent}        enc.setPos(p); enc.patchContainerLen(__lp, 2); buf = enc.rawBuf;${refresh} p = enc.rawPos;`,
+        `${indent}      }`,
+        `${indent}    } else if (__sl > 16383 && __sl <= 536870911) {`,
+        `${indent}      const __w32 = ((__sl << 3) | 4) >>> 0;`,
+        `${indent}      buf[__lp] = __w32 & 0xff; buf[__lp + 1] = (__w32 >>> 8) & 0xff; buf[__lp + 2] = (__w32 >>> 16) & 0xff; buf[__lp + 3] = (__w32 >>> 24) & 0xff;`,
+        `${indent}    } else {`,
+        `${indent}      enc.setPos(p); enc.patchContainerLen(__lp, 4); buf = enc.rawBuf;${refresh} p = enc.rawPos;`,
+        `${indent}    }`,
+        `${indent}  }`,
+        `${indent}}`,
+      );
+      idx++;
+      continue;
+    }
+
+    // Flat repeated inlineFlatLeaf MESSAGE (when not already smallScalar.canInlineLoop)
+    if (
+      !f.isMap &&
+      f.repeated &&
+      f.type === ProtoScalarType.MESSAGE &&
+      f.number <= 1023 &&
+      f.subMsgSymbol
+    ) {
+      const subMeta = localMeta.get(f.subMsgSymbol);
+      if (subMeta && subMeta.inlineFlatLeaf && !subMeta.smallScalar?.canInlineLoop) {
+        const tag = emitFlatTagCode(f.number, 13);
+        const strFields = subMeta.fields.filter((sf) => sf.type === ProtoScalarType.STRING);
+        const preloaded = new Map<number, string>();
+        const elemPreloadLines: string[] = [];
+        const elemLenTerms: string[] = [String(subMeta.staticMinBytes)];
+        const scanLenTerms: string[] = [];
+        strFields.forEach((sf, si) => {
+          const vn = `__es${si}`;
+          preloaded.set(sf.number, vn);
+          const acc = emitFieldValueAccess(sf, '__item');
+          elemPreloadLines.push(`${indent}      const ${vn} = (${acc} ?? '') as string;`);
+          elemLenTerms.push(`${vn}.length`);
+          scanLenTerms.push(`((${acc})?.length ?? 0)`);
+        });
+        const inlineBody = emitInlineFlatLeafBody(
+          subMeta,
+          '__item',
+          preloaded,
+          `${indent}      `,
+          hasView,
+          hasStrWriter,
+        );
+        const staticElemMin = 2 + subMeta.staticMinBytes;
+        const scanLines =
+          scanLenTerms.length > 0
+            ? [
+                `${indent}  let __arrMin = 6 + __arrLen * ${staticElemMin};`,
+                `${indent}  if (__arrMin <= 16383) {`,
+                `${indent}    for (let __i = 0; __i < __arrLen; __i++) {`,
+                `${indent}      const __item = __arr[__i];`,
+                `${indent}      if (__item !== null && __item !== undefined) {`,
+                `${indent}        __arrMin += ${scanLenTerms.join(' + ')};`,
+                `${indent}        if (__arrMin > 16383) break;`,
+                `${indent}      }`,
+                `${indent}    }`,
+                `${indent}  }`,
+              ]
+            : [`${indent}  const __arrMin = 6 + __arrLen * ${staticElemMin};`];
+        out.push(
+          `${indent}{`,
+          `${indent}  if (depth + 1 > $ob.MaxNestingDepth) throw new globalThis.Error(\`omnibuf: encoding nesting depth \${depth + 1} exceeds MaxNestingDepth (\${$ob.MaxNestingDepth})\`);`,
+          `${indent}  const __arr = ${rawAccess} ?? [];`,
+          `${indent}  const __arrLen = __arr.length;`,
+          `${indent}  if (__arrLen > 0 && depth + 2 > $ob.MaxNestingDepth) throw new globalThis.Error(\`omnibuf: encoding nesting depth \${depth + 2} exceeds MaxNestingDepth (\${$ob.MaxNestingDepth})\`);`,
+          ...scanLines,
+          `${indent}  const __arrRes: 2 | 4 = __arrMin > 16383 ? 4 : 2;`,
+          `${indent}  const __hdrNeed = ${tag.bytes} + __arrRes + 5 + (__arrRes === 4 ? __arrMin + 64 : 0);`,
+          `${indent}  if (p + __hdrNeed > buf.length) { enc.setPos(p); enc.ensureCapacity(__hdrNeed); buf = enc.rawBuf;${refresh} }`,
+          `${indent}  ${tag.code}`,
+          `${indent}  const __arrLp = p;`,
+          `${indent}  p += __arrRes;`,
+          `${indent}  buf[p++] = 12;`,
+          `${indent}  if (__arrLen <= 127) {`,
+          `${indent}    buf[p++] = (__arrLen << 1) | 1;`,
+          `${indent}  } else if (__arrLen <= 16383) {`,
+          `${indent}    const __c16 = (__arrLen << 2) | 2;`,
+          `${indent}    buf[p++] = __c16 & 0xff; buf[p++] = (__c16 >>> 8) & 0xff;`,
+          `${indent}  } else {`,
+          `${indent}    const __c32 = ((__arrLen << 3) | 4) >>> 0;`,
+          `${indent}    buf[p++] = __c32 & 0xff; buf[p++] = (__c32 >>> 8) & 0xff; buf[p++] = (__c32 >>> 16) & 0xff; buf[p++] = (__c32 >>> 24) & 0xff;`,
+          `${indent}  }`,
+          `${indent}  for (let __i = 0; __i < __arrLen; __i++) {`,
+          `${indent}    const __item = __arr[__i];`,
+          `${indent}    if (__item === null || __item === undefined) {`,
+          `${indent}      if (p + 2 > buf.length) { enc.setPos(p); enc.ensureCapacity(2); buf = enc.rawBuf;${refresh} }`,
+          `${indent}      buf[p++] = 2; buf[p++] = 0;`,
+          `${indent}      continue;`,
+          `${indent}    }`,
+          emitChildCycleCheck('__item', `${indent}    `),
+          ...elemPreloadLines,
+          `${indent}    const __elemMin = ${elemLenTerms.join(' + ')};`,
+          `${indent}    const __elemRes: 2 | 4 = __elemMin > 16383 ? 4 : 2;`,
+          `${indent}    const __elemNeed = __elemRes === 4 ? 4 + __elemMin + 64 : 2;`,
+          `${indent}    if (p + __elemNeed > buf.length) { enc.setPos(p); enc.ensureCapacity(__elemNeed); buf = enc.rawBuf;${refresh} }`,
+          `${indent}    const __elp = p;`,
+          `${indent}    p += __elemRes;`,
+          inlineBody,
+          `${indent}    const __esl = p - __elp - __elemRes;`,
+          `${indent}    if (__elemRes === 2) {`,
+          `${indent}      if (__esl <= 16383) {`,
+          `${indent}        const __u16 = (__esl << 2) | 2;`,
+          `${indent}        buf[__elp] = __u16 & 0xff; buf[__elp + 1] = (__u16 >>> 8) & 0xff;`,
+          `${indent}      } else {`,
+          `${indent}        enc.setPos(p); enc.patchContainerLen(__elp, 2); buf = enc.rawBuf;${refresh} p = enc.rawPos;`,
+          `${indent}      }`,
+          `${indent}    } else if (__esl > 16383 && __esl <= 536870911) {`,
+          `${indent}      const __w32 = ((__esl << 3) | 4) >>> 0;`,
+          `${indent}      buf[__elp] = __w32 & 0xff; buf[__elp + 1] = (__w32 >>> 8) & 0xff; buf[__elp + 2] = (__w32 >>> 16) & 0xff; buf[__elp + 3] = (__w32 >>> 24) & 0xff;`,
+          `${indent}    } else {`,
+          `${indent}      enc.setPos(p); enc.patchContainerLen(__elp, 4); buf = enc.rawBuf;${refresh} p = enc.rawPos;`,
+          `${indent}    }`,
+          `${indent}  }`,
+          `${indent}  const __asl = p - __arrLp - __arrRes;`,
+          `${indent}  if (__arrRes === 2) {`,
+          `${indent}    if (__asl <= 16383) {`,
+          `${indent}      const __u16 = (__asl << 2) | 2;`,
+          `${indent}      buf[__arrLp] = __u16 & 0xff; buf[__arrLp + 1] = (__u16 >>> 8) & 0xff;`,
+          `${indent}    } else {`,
+          `${indent}      enc.setPos(p); enc.patchContainerLen(__arrLp, 2); buf = enc.rawBuf;${refresh} p = enc.rawPos;`,
+          `${indent}    }`,
+          `${indent}  } else if (__asl > 16383 && __asl <= 536870911) {`,
+          `${indent}    const __w32 = ((__asl << 3) | 4) >>> 0;`,
+          `${indent}    buf[__arrLp] = __w32 & 0xff; buf[__arrLp + 1] = (__w32 >>> 8) & 0xff; buf[__arrLp + 2] = (__w32 >>> 16) & 0xff; buf[__arrLp + 3] = (__w32 >>> 24) & 0xff;`,
+          `${indent}  } else {`,
+          `${indent}    enc.setPos(p); enc.patchContainerLen(__arrLp, 4); buf = enc.rawBuf;${refresh} p = enc.rawPos;`,
+          `${indent}  }`,
+          `${indent}}`,
+        );
+        idx++;
+        continue;
+      }
+    }
+
+    // Fallback for maps, bytes, other repeated arrays, non-inlined sub-messages, or fieldNum > 1023
+    out.push(`${indent}enc.setPos(p);`);
+    out.push(emitEncodeField(f, 'msg', indent, localMeta, 'depth', 'visiting'));
+    out.push(`${indent}buf = enc.rawBuf;${refresh} p = enc.rawPos;`);
+    idx++;
+  }
+
+  return out.join('\n');
 }
 
 function emitInlineScalarElementField(f: ResolvedField, indent: string): string {
@@ -849,6 +1691,10 @@ function emitEncodeScalarOrSubMsgWithVar(
           ].join('\n');
         }
         const staticElemMin = 2 + (subMeta?.staticMinBytes ?? 0);
+        const itemCycleCond =
+          visitingExpr === 'undefined'
+            ? 'enc.hasVisit(item)'
+            : `${visitingExpr} !== undefined ? ${visitingExpr}.has(item) : enc.hasVisit(item)`;
         return [
           `${indent}{`,
           `${indent}  if (${depthExpr} + 1 > $ob.MaxNestingDepth) throw new globalThis.Error(\`omnibuf: encoding nesting depth \${${depthExpr} + 1} exceeds MaxNestingDepth (\${$ob.MaxNestingDepth})\`);`,
@@ -860,6 +1706,7 @@ function emitEncodeScalarOrSubMsgWithVar(
           `${indent}    for (let i = 0; i < arr.length; i++) {`,
           `${indent}      const item = arr[i];`,
           `${indent}      if (item !== null && item !== undefined) {`,
+          `${indent}        if (${itemCycleCond}) throw new globalThis.Error('omnibuf: cyclic message reference detected during encoding');`,
           `${indent}        const em = minBytes${sub}(item, ${depthExpr} + 2, ${visitingExpr});`,
           `${indent}        if (em > 16383) hasLargeElem = true;`,
           `${indent}        arrMin += em;`,
@@ -870,6 +1717,7 @@ function emitEncodeScalarOrSubMsgWithVar(
           `${indent}  enc.beginSubMsgArr(${num}, arrMin, arr.length);`,
           `${indent}  for (let i = 0; i < arr.length; i++) {`,
           `${indent}    const item = arr[i];`,
+          `${indent}    if (item !== null && item !== undefined && (${itemCycleCond})) throw new globalThis.Error('omnibuf: cyclic message reference detected during encoding');`,
           `${indent}    const elemMin = hasLargeElem && item !== null && item !== undefined ? minBytes${sub}(item, ${depthExpr} + 2, ${visitingExpr}) : 0;`,
           `${indent}    enc.beginSubMsgElem(elemMin);`,
           `${indent}    if (item !== null && item !== undefined) encode${sub}(enc, item, options, ${depthExpr} + 2, ${visitingExpr});`,
@@ -916,10 +1764,15 @@ function emitEncodeScalarOrSubMsgWithVar(
       return `${indent}enc.writeBytes(${num}, ${val} ?? new globalThis.Uint8Array(0));`;
     case ProtoScalarType.MESSAGE: {
       const sub = f.subMsgSymbol!;
+      const cycleCond =
+        visitingExpr === 'undefined'
+          ? 'enc.hasVisit(subVal)'
+          : `${visitingExpr} !== undefined ? ${visitingExpr}.has(subVal) : enc.hasVisit(subVal)`;
       return [
         `${indent}{`,
         `${indent}  const subVal = ${val};`,
         `${indent}  if (subVal !== null && subVal !== undefined) {`,
+        `${indent}    if (${cycleCond}) throw new globalThis.Error('omnibuf: cyclic message reference detected during encoding');`,
         `${indent}    enc.beginSubMsg(${num}, minBytes${sub}(subVal, ${depthExpr} + 1, ${visitingExpr}));`,
         `${indent}    encode${sub}(enc, subVal, options, ${depthExpr} + 1, ${visitingExpr});`,
         `${indent}    enc.endSubMsg();`,
@@ -2517,6 +3370,27 @@ export function generateFileCode(
     const { fields } = resolvedByMessage.get(msgInfo.exportName)!;
     localMessageMeta.set(msgInfo.exportName, computeLocalMessageMeta(fields));
   }
+  for (const msgInfo of localMessages) {
+    const meta = localMessageMeta.get(msgInfo.exportName)!;
+    let allLeaves = true;
+    for (const f of meta.fields) {
+      if (
+        f.type === ProtoScalarType.MESSAGE ||
+        (f.isMap && f.mapValType === ProtoScalarType.MESSAGE)
+      ) {
+        const sym = f.isMap ? f.mapValMsgSymbol : f.subMsgSymbol;
+        const subMeta = sym ? localMessageMeta.get(sym) : undefined;
+        if (!subMeta || !subMeta.isLeaf) {
+          allLeaves = false;
+        }
+        if (!f.isMap && f.number <= 1023 && subMeta && subMeta.inlineFlatLeaf) {
+          if (subMeta.needsEncodeView) meta.needsEncodeView = true;
+          if (subMeta.needsStrWriter) meta.needsStrWriter = true;
+        }
+      }
+    }
+    meta.allChildrenAreLeaves = allLeaves;
+  }
   // Propagate transitive DataView requirements across local sub-message references
   let dvChanged = true;
   while (dvChanged) {
@@ -2620,6 +3494,7 @@ export function generateFileCode(
     // 2b. Hidden-Class Message Implementation
     lines.push(`class ${msgName}Msg implements ${msgName} {`);
     lines.push(`  declare $typeName: ${JSON.stringify(fullTypeName)};`);
+    lines.push('  declare $unknown?: $ob.UnknownField[] | undefined;');
     for (const oneof of oneofs) {
       const variants = oneof.fields.map(
         (f) =>
@@ -2674,6 +3549,9 @@ export function generateFileCode(
     lines.push('}');
     lines.push(
       `globalThis.Object.defineProperty(${msgName}Msg.prototype, '$typeName', { value: ${JSON.stringify(fullTypeName)}, enumerable: false, writable: true, configurable: true });`,
+    );
+    lines.push(
+      `globalThis.Object.defineProperty(${msgName}Msg.prototype, '$unknown', { value: undefined, enumerable: false, writable: true, configurable: true });`,
     );
     for (const f of fields) {
       if (
@@ -2799,39 +3677,76 @@ export function generateFileCode(
       '    throw new globalThis.Error(`omnibuf: encoding nesting depth ${depth} exceeds MaxNestingDepth (${$ob.MaxNestingDepth})`);',
     );
     lines.push('  }');
-    if (!msgMeta.isLeaf) {
-      lines.push('  const __visiting = visiting ?? new globalThis.Set<object>();');
-      lines.push('  if (__visiting.has(msg)) {');
+    const hasEncView = msgMeta.needsEncodeView;
+    const hasStrWriter = msgMeta.needsStrWriter;
+    const emitUnknownTail = (ind: string): void => {
+      lines.push(`${ind}if (__writeUnknown) {`);
+      lines.push(`${ind}  const __unk = (msg as any).$unknown;`);
+      lines.push(`${ind}  if (__unk !== undefined && globalThis.Array.isArray(__unk)) {`);
+      lines.push(`${ind}    enc.setPos(p);`);
+      lines.push(`${ind}    for (let __ui = 0; __ui < __unk.length; __ui++) {`);
+      lines.push(`${ind}      const __uf = __unk[__ui] as $ob.UnknownField;`);
+      lines.push(`${ind}      enc.writeTag(__uf.no, __uf.wireType);`);
+      lines.push(`${ind}      enc.writeRaw(__uf.data);`);
+      lines.push(`${ind}    }`);
+      lines.push(`${ind}    p = enc.rawPos;`);
+      lines.push(`${ind}  }`);
+      lines.push(`${ind}}`);
+      lines.push(`${ind}enc.setPos(p);`);
+    };
+    if (msgMeta.isLeaf) {
+      lines.push('  const __writeUnknown = options?.writeUnknownFields === true;');
+      lines.push('  let buf = enc.rawBuf;');
+      if (hasEncView) lines.push('  let view = enc.rawView;');
+      if (hasStrWriter) lines.push('  let strWriter = enc.rawStrWriter;');
+      lines.push('  let p = enc.rawPos;');
+      lines.push(
+        emitFlatEncodeFields(fields, msgMeta, localMessageMeta, '  ', hasEncView, hasStrWriter),
+      );
+      emitUnknownTail('  ');
+    } else if (msgMeta.allChildrenAreLeaves) {
+      lines.push(
+        '  if (depth > 0 && (visiting !== undefined ? visiting.has(msg) : enc.hasVisit(msg))) {',
+      );
       lines.push(
         "    throw new globalThis.Error('omnibuf: cyclic message reference detected during encoding');",
       );
       lines.push('  }');
-      lines.push('  __visiting.add(msg);');
-      lines.push('  try {');
-      for (const f of fields) {
-        lines.push(emitEncodeField(f, 'msg', '    ', localMessageMeta, 'depth', '__visiting'));
-      }
+      lines.push('  const __writeUnknown = options?.writeUnknownFields === true;');
+      lines.push('  let buf = enc.rawBuf;');
+      if (hasEncView) lines.push('  let view = enc.rawView;');
+      if (hasStrWriter) lines.push('  let strWriter = enc.rawStrWriter;');
+      lines.push('  let p = enc.rawPos;');
       lines.push(
-        '    if (options?.writeUnknownFields && globalThis.Array.isArray((msg as any).$unknown)) {',
+        emitFlatEncodeFields(fields, msgMeta, localMessageMeta, '  ', hasEncView, hasStrWriter),
       );
-      lines.push('      for (const uf of (msg as any).$unknown as $ob.UnknownField[]) {');
-      lines.push('        enc.writeTag(uf.no, uf.wireType);');
-      lines.push('        enc.writeRaw(uf.data);');
-      lines.push('      }');
-      lines.push('    }');
-      lines.push('  } finally {');
-      lines.push('    __visiting.delete(msg);');
-      lines.push('  }');
+      emitUnknownTail('  ');
     } else {
-      for (const f of fields) {
-        lines.push(emitEncodeField(f, 'msg', '  ', localMessageMeta, 'depth', 'visiting'));
-      }
+      lines.push('  if (visiting !== undefined) {');
+      lines.push('    if (visiting.has(msg)) {');
       lines.push(
-        '  if (options?.writeUnknownFields && globalThis.Array.isArray((msg as any).$unknown)) {',
+        "      throw new globalThis.Error('omnibuf: cyclic message reference detected during encoding');",
       );
-      lines.push('    for (const uf of (msg as any).$unknown as $ob.UnknownField[]) {');
-      lines.push('      enc.writeTag(uf.no, uf.wireType);');
-      lines.push('      enc.writeRaw(uf.data);');
+      lines.push('    }');
+      lines.push('    visiting.add(msg);');
+      lines.push('  } else {');
+      lines.push('    enc.pushVisit(msg);');
+      lines.push('  }');
+      lines.push('  try {');
+      lines.push('    const __writeUnknown = options?.writeUnknownFields === true;');
+      lines.push('    let buf = enc.rawBuf;');
+      if (hasEncView) lines.push('    let view = enc.rawView;');
+      if (hasStrWriter) lines.push('    let strWriter = enc.rawStrWriter;');
+      lines.push('    let p = enc.rawPos;');
+      lines.push(
+        emitFlatEncodeFields(fields, msgMeta, localMessageMeta, '    ', hasEncView, hasStrWriter),
+      );
+      emitUnknownTail('    ');
+      lines.push('  } finally {');
+      lines.push('    if (visiting !== undefined) {');
+      lines.push('      visiting.delete(msg);');
+      lines.push('    } else {');
+      lines.push('      enc.popVisit();');
       lines.push('    }');
       lines.push('  }');
     }
@@ -3014,7 +3929,7 @@ export function generateFileCode(
     lines.push('    }');
     lines.push('  }');
     lines.push(
-      "  if (unknownFields !== null && unknownFields.length > 0 && !('$unknown' in out)) {",
+      '  if (unknownFields !== null && unknownFields.length > 0 && (out as any).$unknown !== unknownFields) {',
     );
     lines.push(
       "    globalThis.Object.defineProperty(out, '$unknown', { value: unknownFields, enumerable: false, writable: true, configurable: true });",

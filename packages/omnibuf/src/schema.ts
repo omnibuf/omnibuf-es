@@ -579,6 +579,7 @@ export class MessageSchema<
   private readonly defaultProto: object | null;
   private readonly precomputedDescMap: PropertyDescriptorMap | null;
   private generatedHooks?: GeneratedCodecHooks<T>;
+  private generatedEncode?: GeneratedCodecHooks<T>['encode'];
   private readonly typeNameDesc: PropertyDescriptor;
   private cachedMeta: SchemaMeta | null = null;
   private cachedShallowMeta: SchemaMeta | null = null;
@@ -595,6 +596,7 @@ export class MessageSchema<
     this.shortName = shortMessageName(typeName);
     this.factory = factory;
     this.generatedHooks = generatedHooks;
+    this.generatedEncode = generatedHooks?.encode;
     this.typeNameDesc = {
       value: typeName,
       enumerable: false,
@@ -1003,6 +1005,7 @@ export class MessageSchema<
    */
   setGeneratedCodec(hooks: GeneratedCodecHooks<T>): this {
     this.generatedHooks = hooks;
+    this.generatedEncode = hooks.encode;
     return this;
   }
 
@@ -1587,7 +1590,12 @@ export class MessageSchema<
       let startPos = 0;
       try {
         startPos = sharedEncoder.beginMessage();
-        this.encodeInto(sharedEncoder, msg, options);
+        const genEnc = this.generatedEncode;
+        if (genEnc !== undefined && !options?.selfDescribing) {
+          genEnc(sharedEncoder, msg, options, 0);
+        } else {
+          this.encodeInto(sharedEncoder, msg, options);
+        }
         return sharedEncoder.endMessage(startPos);
       } catch (err) {
         sharedEncoder.abortMessage(startPos);
@@ -1605,6 +1613,11 @@ export class MessageSchema<
    * Encodes `msg` into `enc` in a single forward pass.
    */
   encodeInto(enc: Encoder, msg: T, options?: BinaryWriteOptions): void {
+    const genEnc = this.generatedEncode;
+    if (genEnc !== undefined && !options?.selfDescribing) {
+      genEnc(enc, msg, options, 0);
+      return;
+    }
     const deterministic = options?.deterministic ?? false;
     const writeUnknown = options?.writeUnknownFields ?? false;
     const selfDescribing = Boolean(options?.selfDescribing);
@@ -1619,8 +1632,8 @@ export class MessageSchema<
         );
       }
     }
-    if (this.generatedHooks?.encode !== undefined && (!selfDescribing || !this.isCyclicOrDeep())) {
-      this.generatedHooks.encode(enc, msg, options, 0, new Set<object>());
+    if (genEnc !== undefined && (!selfDescribing || !this.isCyclicOrDeep())) {
+      genEnc(enc, msg, options, 0);
       return;
     }
     const rootCoveredHops = Math.floor((MaxNestingDepth - 2) / 2);
@@ -1632,7 +1645,6 @@ export class MessageSchema<
       selfDescribing,
       0,
       rootCoveredHops,
-      new Set<object>(),
     );
   }
 
@@ -1654,12 +1666,18 @@ export class MessageSchema<
         `omnibuf: encoding nesting depth ${msgDepth} exceeds MaxNestingDepth (${MaxNestingDepth})`,
       );
     }
-    const activeVisiting = visiting ?? new Set<object>();
-    if (msg && typeof msg === 'object') {
-      if (activeVisiting.has(msg)) {
-        throw new Error('omnibuf: cyclic message reference detected during encoding');
+    const isObj = msg !== null && msg !== undefined && typeof msg === 'object';
+    let pushed = false;
+    if (isObj) {
+      if (visiting !== undefined) {
+        if (visiting.has(msg)) {
+          throw new Error('omnibuf: cyclic message reference detected during encoding');
+        }
+        visiting.add(msg);
+      } else {
+        enc.pushVisit(msg);
       }
-      activeVisiting.add(msg);
+      pushed = true;
     }
     try {
       let activeCovered = coveredHops;
@@ -1668,9 +1686,16 @@ export class MessageSchema<
         writeField0SchemaMeta(enc, this.getSchemaMeta(0, msg, undefined, baseDepth), deterministic);
         activeCovered = Math.floor((MaxNestingDepth - baseDepth - 1) / 2);
       }
-      if (this.generatedHooks?.encode && (!selfDescribing || !this.isCyclicOrDeep())) {
-        activeVisiting.delete(msg);
-        this.generatedHooks.encode(
+      if (this.generatedEncode && (!selfDescribing || !this.isCyclicOrDeep())) {
+        if (pushed) {
+          if (visiting !== undefined) {
+            visiting.delete(msg);
+          } else {
+            enc.popVisit();
+          }
+          pushed = false;
+        }
+        this.generatedEncode(
           enc,
           msg as Partial<T>,
           {
@@ -1678,7 +1703,7 @@ export class MessageSchema<
             writeUnknownFields: writeUnknown,
           },
           msgDepth,
-          activeVisiting,
+          visiting,
         );
         return;
       }
@@ -1718,7 +1743,7 @@ export class MessageSchema<
               selfDescribing,
               msgDepth + 1,
               activeCovered - 1,
-              activeVisiting,
+              visiting,
             );
           } else if (!f.optional) {
             subSchema.encodeBody(
@@ -1729,7 +1754,7 @@ export class MessageSchema<
               selfDescribing,
               msgDepth + 1,
               activeCovered - 1,
-              activeVisiting,
+              visiting,
             );
           }
           enc.endSubMsg();
@@ -1754,21 +1779,27 @@ export class MessageSchema<
           selfDescribing,
           msgDepth,
           activeCovered,
-          activeVisiting,
+          visiting,
         );
       }
 
-      if (writeUnknown && msg && Array.isArray(msg.$unknown)) {
-        const unknown: UnknownField[] = msg.$unknown;
-        for (let i = 0; i < unknown.length; i++) {
-          const uf = unknown[i]!;
-          enc.writeTag(uf.no, uf.wireType);
-          enc.writeRaw(uf.data);
+      if (writeUnknown && msg) {
+        const unknown = msg.$unknown as UnknownField[] | undefined;
+        if (unknown !== undefined && Array.isArray(unknown)) {
+          for (let i = 0; i < unknown.length; i++) {
+            const uf = unknown[i]!;
+            enc.writeTag(uf.no, uf.wireType);
+            enc.writeRaw(uf.data);
+          }
         }
       }
     } finally {
-      if (msg && typeof msg === 'object') {
-        activeVisiting.delete(msg);
+      if (pushed) {
+        if (visiting !== undefined) {
+          visiting.delete(msg);
+        } else {
+          enc.popVisit();
+        }
       }
     }
   }
@@ -1996,7 +2027,7 @@ export class MessageSchema<
       }
     }
 
-    if (unknownFields && unknownFields.length > 0 && !('$unknown' in out)) {
+    if (unknownFields && unknownFields.length > 0 && out.$unknown !== unknownFields) {
       Object.defineProperty(out, '$unknown', {
         value: unknownFields,
         enumerable: false,

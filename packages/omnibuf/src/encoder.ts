@@ -47,6 +47,8 @@ export class Encoder {
   private lenWidthStack = new Uint8Array(MaxNestingDepth * 2 + 8);
   private elemCountStack = new Int32Array(MaxNestingDepth * 2 + 8);
   private depth = 0;
+  private visitStack: (object | undefined)[] = new Array<object | undefined>(MaxNestingDepth + 8);
+  private visitLen = 0;
 
   constructor(initialCapacityOrBuffer: number | Uint8Array = 512, initialPos = 0) {
     if (initialCapacityOrBuffer instanceof Uint8Array) {
@@ -96,12 +98,70 @@ export class Encoder {
     }
   }
 
+  private clearVisits(): void {
+    const len = this.visitLen;
+    if (len > 0) {
+      const stack = this.visitStack;
+      for (let i = 0; i < len; i++) {
+        stack[i] = undefined;
+      }
+      this.visitLen = 0;
+    }
+  }
+
+  /**
+   * Checks whether `msg` is currently an active ancestor on this encoder's cycle-detection stack.
+   */
+  hasVisit(msg: object): boolean {
+    const len = this.visitLen;
+    if (len === 0) return false;
+    const stack = this.visitStack;
+    if (len === 1) return stack[0] === msg;
+    for (let i = 0; i < len; i++) {
+      if (stack[i] === msg) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Pushes `msg` onto this encoder's cycle-detection ancestor stack, throwing if a cycle is detected.
+   */
+  pushVisit(msg: object): void {
+    const len = this.visitLen;
+    const stack = this.visitStack;
+    if (len === 1) {
+      if (stack[0] === msg) {
+        throw new Error('omnibuf: cyclic message reference detected during encoding');
+      }
+    } else if (len > 1) {
+      for (let i = 0; i < len; i++) {
+        if (stack[i] === msg) {
+          throw new Error('omnibuf: cyclic message reference detected during encoding');
+        }
+      }
+    }
+    stack[len] = msg;
+    this.visitLen = len + 1;
+  }
+
+  /**
+   * Pops the most recently pushed ancestor from this encoder's cycle-detection stack.
+   */
+  popVisit(): void {
+    const next = this.visitLen - 1;
+    if (next >= 0) {
+      this.visitStack[next] = undefined;
+      this.visitLen = next;
+    }
+  }
+
   /**
    * Clears the encoder buffer for zero-allocation reuse.
    */
   reset(): void {
     this.pos = 0;
     this.depth = 0;
+    this.clearVisits();
   }
 
   /**
@@ -109,6 +169,9 @@ export class Encoder {
    */
   beginMessage(minRemaining = 1024): number {
     this.depth = 0;
+    if (this.visitLen !== 0) {
+      this.clearVisits();
+    }
     if (this.buf.length > MAX_RETAINED_SLAB) {
       const cap = Math.max(8192, minRemaining);
       this.setBuf(cap > 8192 ? allocBytes(cap) : new Uint8Array(cap));
@@ -142,10 +205,7 @@ export class Encoder {
       this.pos = 0;
       return out;
     }
-    const out = allocBytes(len);
-    if (len > 0) {
-      out.set(this.buf.subarray(startPos, endPos), 0);
-    }
+    const out = len === 0 ? new Uint8Array(0) : this.buf.slice(startPos, endPos);
     this.pos = startPos;
     if (this.buf.length > MAX_RETAINED_SLAB && startPos === 0) {
       this.setBuf(new Uint8Array(8192));
@@ -160,6 +220,7 @@ export class Encoder {
   abortMessage(startPos: number): void {
     this.pos = startPos;
     this.depth = 0;
+    this.clearVisits();
     if (this.buf.length > MAX_RETAINED_SLAB && startPos === 0) {
       this.setBuf(new Uint8Array(8192));
     }
@@ -184,12 +245,7 @@ export class Encoder {
    * Returns a standalone copy of the encoded packet bytes.
    */
   bytes(): Uint8Array {
-    const len = this.pos;
-    const out = allocBytes(len);
-    if (len > 0) {
-      out.set(this.buf.subarray(0, len), 0);
-    }
-    return out;
+    return this.pos === 0 ? new Uint8Array(0) : this.buf.slice(0, this.pos);
   }
 
   /**
@@ -217,6 +273,14 @@ export class Encoder {
     const nextBuf = allocBytes(nextCap);
     nextBuf.set(this.buf.subarray(0, this.pos), 0);
     this.setBuf(nextBuf);
+  }
+
+  /**
+   * Exposes the cached native UTF-8 writer bound to `rawBuf` (if provided by the active `StringCodec`).
+   * Callers must refresh this after any call that may grow `rawBuf`.
+   */
+  get rawStrWriter(): ((str: string, offset: number) => number) | null {
+    return this.getStrWriter();
   }
 
   /**
@@ -309,22 +373,35 @@ export class Encoder {
       this.buf[this.pos++] = 0x01; // Prefix-Varint(0)
       return;
     }
-    if (n <= 42) {
-      // Single-pass UTF-8 fast path: max byte length is 42 * 3 = 126 <= 127 (1-byte Prefix-Varint)
+    if (n <= 16) {
+      // Short ASCII fast path (<= 16 chars): pure-JS byte copy beats C++/N-API boundary crossing.
+      // Max UTF-8 length is 16 * 3 = 48 <= 127 (always 1-byte Prefix-Varint).
       if (this.pos + 1 + n * 3 > this.buf.length) {
         this.ensureCapacity(1 + n * 3);
       }
-      const writer = this.getStrWriter();
       const buf = this.buf;
       const lenPos = this.pos;
-      if (writer !== null) {
-        const written = writer(s, lenPos + 1);
-        buf[lenPos] = (written << 1) | 1;
-        this.pos = lenPos + 1 + written;
+      const base = lenPos + 1;
+      let i = 0;
+      for (; i < n; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 0x80) break;
+        buf[base + i] = c;
+      }
+      if (i === n) {
+        buf[lenPos] = (n << 1) | 1;
+        this.pos = base + n;
         return;
       }
-      let p = lenPos + 1;
-      for (let i = 0; i < n; i++) {
+      const writer = this.getStrWriter();
+      if (writer !== null) {
+        const written = writer(s, base);
+        buf[lenPos] = (written << 1) | 1;
+        this.pos = base + written;
+        return;
+      }
+      let p = base + i;
+      for (; i < n; i++) {
         const c = s.charCodeAt(i);
         if (c < 0x80) {
           buf[p++] = c;
@@ -353,9 +430,130 @@ export class Encoder {
           buf[p++] = 0x80 | (c & 0x3f);
         }
       }
-      const byteLen = p - (lenPos + 1);
-      buf[lenPos] = (byteLen << 1) | 1;
+      buf[lenPos] = ((p - base) << 1) | 1;
       this.pos = p;
+      return;
+    }
+    if (n <= 42) {
+      // Single-pass UTF-8 fast path: max byte length is 42 * 3 = 126 <= 127 (1-byte Prefix-Varint).
+      if (this.pos + 1 + n * 3 > this.buf.length) {
+        this.ensureCapacity(1 + n * 3);
+      }
+      const writer = this.getStrWriter();
+      const buf = this.buf;
+      const lenPos = this.pos;
+      const base = lenPos + 1;
+      if (writer !== null) {
+        const written = writer(s, base);
+        buf[lenPos] = (written << 1) | 1;
+        this.pos = base + written;
+        return;
+      }
+      let i = 0;
+      for (; i < n; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 0x80) break;
+        buf[base + i] = c;
+      }
+      if (i === n) {
+        buf[lenPos] = (n << 1) | 1;
+        this.pos = base + n;
+        return;
+      }
+      let p = base + i;
+      for (; i < n; i++) {
+        const c = s.charCodeAt(i);
+        if (c < 0x80) {
+          buf[p++] = c;
+        } else if (c < 0x800) {
+          buf[p++] = 0xc0 | (c >> 6);
+          buf[p++] = 0x80 | (c & 0x3f);
+        } else if (
+          c >= 0xd800 &&
+          c <= 0xdbff &&
+          i + 1 < n &&
+          s.charCodeAt(i + 1) >= 0xdc00 &&
+          s.charCodeAt(i + 1) <= 0xdfff
+        ) {
+          const cp = 0x10000 + (((c & 0x3ff) << 10) | (s.charCodeAt(++i) & 0x3ff));
+          buf[p++] = 0xf0 | (cp >> 18);
+          buf[p++] = 0x80 | ((cp >> 12) & 0x3f);
+          buf[p++] = 0x80 | ((cp >> 6) & 0x3f);
+          buf[p++] = 0x80 | (cp & 0x3f);
+        } else if (c >= 0xd800 && c <= 0xdfff) {
+          buf[p++] = 0xef;
+          buf[p++] = 0xbf;
+          buf[p++] = 0xbd;
+        } else {
+          buf[p++] = 0xe0 | (c >> 12);
+          buf[p++] = 0x80 | ((c >> 6) & 0x3f);
+          buf[p++] = 0x80 | (c & 0x3f);
+        }
+      }
+      buf[lenPos] = ((p - base) << 1) | 1;
+      this.pos = p;
+      return;
+    }
+    if (n <= 64 && this.getStrWriter() === null) {
+      // Browser/pure-JS ASCII fast path for 43..64 chars when no native writer is installed.
+      if (this.pos + 2 + n * 3 > this.buf.length) {
+        this.ensureCapacity(2 + n * 3);
+      }
+      const buf = this.buf;
+      const lenPos = this.pos;
+      const base = lenPos + 1;
+      let i = 0;
+      for (; i < n; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 0x80) break;
+        buf[base + i] = c;
+      }
+      if (i === n) {
+        buf[lenPos] = (n << 1) | 1;
+        this.pos = base + n;
+        return;
+      }
+      let p = base + i;
+      for (; i < n; i++) {
+        const c = s.charCodeAt(i);
+        if (c < 0x80) {
+          buf[p++] = c;
+        } else if (c < 0x800) {
+          buf[p++] = 0xc0 | (c >> 6);
+          buf[p++] = 0x80 | (c & 0x3f);
+        } else if (
+          c >= 0xd800 &&
+          c <= 0xdbff &&
+          i + 1 < n &&
+          s.charCodeAt(i + 1) >= 0xdc00 &&
+          s.charCodeAt(i + 1) <= 0xdfff
+        ) {
+          const cp = 0x10000 + (((c & 0x3ff) << 10) | (s.charCodeAt(++i) & 0x3ff));
+          buf[p++] = 0xf0 | (cp >> 18);
+          buf[p++] = 0x80 | ((cp >> 12) & 0x3f);
+          buf[p++] = 0x80 | ((cp >> 6) & 0x3f);
+          buf[p++] = 0x80 | (cp & 0x3f);
+        } else if (c >= 0xd800 && c <= 0xdfff) {
+          buf[p++] = 0xef;
+          buf[p++] = 0xbf;
+          buf[p++] = 0xbd;
+        } else {
+          buf[p++] = 0xe0 | (c >> 12);
+          buf[p++] = 0x80 | ((c >> 6) & 0x3f);
+          buf[p++] = 0x80 | (c & 0x3f);
+        }
+      }
+      const byteLen = p - base;
+      if (byteLen <= 127) {
+        buf[lenPos] = (byteLen << 1) | 1;
+        this.pos = p;
+      } else {
+        buf.copyWithin(lenPos + 2, base, p);
+        const u16 = ((byteLen << 2) | 2) & 0xffff;
+        buf[lenPos] = u16 & 0xff;
+        buf[lenPos + 1] = (u16 >>> 8) & 0xff;
+        this.pos = p + 1;
+      }
       return;
     }
     const codec = getStringCodec();
@@ -539,6 +737,58 @@ export class Encoder {
     this.buf.copyWithin(pos + 9, pos + 1, this.pos);
     writeVarintAt(this.buf, pos, BigInt(v));
     this.pos += 8;
+  }
+
+  /**
+   * Backpatches a container length slot at `lenPos` (with `reserved` = 2 or 4 bytes)
+   * up to `this.pos`, shifting payload bytes if the actual length crosses a varint width boundary.
+   */
+  patchContainerLen(lenPos: number, reserved: 2 | 4): void {
+    const subLen = this.pos - (lenPos + reserved);
+    if (reserved === 2) {
+      if (subLen <= 16383) {
+        const u16 = ((subLen << 2) | 2) & 0xffff;
+        this.buf[lenPos] = u16 & 0xff;
+        this.buf[lenPos + 1] = (u16 >>> 8) & 0xff;
+        return;
+      }
+      if (subLen <= 536870911) {
+        this.ensureCapacity(2);
+        this.buf.copyWithin(lenPos + 4, lenPos + 2, this.pos);
+        const w32 = ((subLen << 3) | 4) >>> 0;
+        this.buf[lenPos] = w32 & 0xff;
+        this.buf[lenPos + 1] = (w32 >>> 8) & 0xff;
+        this.buf[lenPos + 2] = (w32 >>> 16) & 0xff;
+        this.buf[lenPos + 3] = (w32 >>> 24) & 0xff;
+        this.pos += 2;
+        return;
+      }
+      this.ensureCapacity(7);
+      this.buf.copyWithin(lenPos + 9, lenPos + 2, this.pos);
+      writeVarintAt(this.buf, lenPos, BigInt(subLen));
+      this.pos += 7;
+      return;
+    }
+    if (subLen > 16383 && subLen <= 536870911) {
+      const w32 = ((subLen << 3) | 4) >>> 0;
+      this.buf[lenPos] = w32 & 0xff;
+      this.buf[lenPos + 1] = (w32 >>> 8) & 0xff;
+      this.buf[lenPos + 2] = (w32 >>> 16) & 0xff;
+      this.buf[lenPos + 3] = (w32 >>> 24) & 0xff;
+      return;
+    }
+    if (subLen <= 16383) {
+      this.buf.copyWithin(lenPos + 2, lenPos + 4, this.pos);
+      const u16 = ((subLen << 2) | 2) & 0xffff;
+      this.buf[lenPos] = u16 & 0xff;
+      this.buf[lenPos + 1] = (u16 >>> 8) & 0xff;
+      this.pos -= 2;
+      return;
+    }
+    this.ensureCapacity(5);
+    this.buf.copyWithin(lenPos + 9, lenPos + 4, this.pos);
+    writeVarintAt(this.buf, lenPos, BigInt(subLen));
+    this.pos += 5;
   }
 
   /**
@@ -990,7 +1240,6 @@ export class Encoder {
       if (this.pos + tagBytes + 1 + n * 3 > this.buf.length) {
         this.ensureCapacity(tagBytes + 1 + n * 3);
       }
-      const writer = this.getStrWriter();
       const buf = this.buf;
       let p = this.pos;
       if (tagBytes === 1) {
@@ -1001,14 +1250,40 @@ export class Encoder {
         buf[p++] = (t16 >>> 8) & 0xff;
       }
       const lenPos = p;
-      p = lenPos + 1;
+      const base = lenPos + 1;
+      if (n <= 16) {
+        let i = 0;
+        for (; i < n; i++) {
+          const c = s.charCodeAt(i);
+          if (c >= 0x80) break;
+          buf[base + i] = c;
+        }
+        if (i === n) {
+          buf[lenPos] = (n << 1) | 1;
+          this.pos = base + n;
+          return;
+        }
+      }
+      const writer = this.getStrWriter();
       if (writer !== null) {
-        const written = writer(s, p);
+        const written = writer(s, base);
         buf[lenPos] = (written << 1) | 1;
-        this.pos = p + written;
+        this.pos = base + written;
         return;
       }
-      for (let i = 0; i < n; i++) {
+      let i = 0;
+      for (; i < n; i++) {
+        const c = s.charCodeAt(i);
+        if (c >= 0x80) break;
+        buf[base + i] = c;
+      }
+      if (i === n) {
+        buf[lenPos] = (n << 1) | 1;
+        this.pos = base + n;
+        return;
+      }
+      p = base + i;
+      for (; i < n; i++) {
         const c = s.charCodeAt(i);
         if (c < 0x80) {
           buf[p++] = c;
@@ -1037,7 +1312,7 @@ export class Encoder {
           buf[p++] = 0x80 | (c & 0x3f);
         }
       }
-      buf[lenPos] = ((p - (lenPos + 1)) << 1) | 1;
+      buf[lenPos] = ((p - base) << 1) | 1;
       this.pos = p;
       return;
     }
@@ -1100,43 +1375,58 @@ export class Encoder {
         buf[p++] = (c32 >>> 24) & 0xff;
       }
       let writer = this.getStrWriter();
-      if (writer !== null) {
-        for (let i = 0; i < count; i++) {
-          const s = items[i]!;
-          const n = s.length;
-          if (n === 0) {
-            if (p >= buf.length) {
-              this.pos = p;
-              this.ensureCapacity(1);
-              buf = this.buf;
-              writer = this.getStrWriter()!;
-            }
-            buf[p++] = 0x01;
-          } else if (n <= 42) {
-            if (p + 1 + n * 3 > buf.length) {
-              this.pos = p;
-              this.ensureCapacity(1 + n * 3);
-              buf = this.buf;
-              writer = this.getStrWriter()!;
-            }
-            const written = writer(s, p + 1);
-            buf[p] = (written << 1) | 1;
-            p += 1 + written;
+      for (let i = 0; i < count; i++) {
+        const s = items[i]!;
+        const n = s.length;
+        if (n === 0) {
+          if (p >= buf.length) {
+            this.pos = p;
+            this.ensureCapacity(1);
+            buf = this.buf;
+            writer = this.getStrWriter();
+          }
+          buf[p++] = 0x01;
+        } else if (n <= 16) {
+          if (p + 1 + n > buf.length) {
+            this.pos = p;
+            this.ensureCapacity(1 + n * 3);
+            buf = this.buf;
+            writer = this.getStrWriter();
+          }
+          const base = p + 1;
+          let j = 0;
+          for (; j < n; j++) {
+            const c = s.charCodeAt(j);
+            if (c >= 0x80) break;
+            buf[base + j] = c;
+          }
+          if (j === n) {
+            buf[p] = (n << 1) | 1;
+            p = base + n;
           } else {
             this.pos = p;
             this.writeRawStringPayload(s);
             buf = this.buf;
             p = this.pos;
+            writer = this.getStrWriter();
+          }
+        } else if (n <= 42 && writer !== null) {
+          if (p + 1 + n * 3 > buf.length) {
+            this.pos = p;
+            this.ensureCapacity(1 + n * 3);
+            buf = this.buf;
             writer = this.getStrWriter()!;
           }
+          const written = writer(s, p + 1);
+          buf[p] = (written << 1) | 1;
+          p += 1 + written;
+        } else {
+          this.pos = p;
+          this.writeRawStringPayload(s);
+          buf = this.buf;
+          p = this.pos;
+          writer = this.getStrWriter();
         }
-      } else {
-        this.pos = p;
-        for (let i = 0; i < count; i++) {
-          this.writeRawStringPayload(items[i]!);
-        }
-        buf = this.buf;
-        p = this.pos;
       }
       const subLen = p - (lenPos + reserved);
       if (reserved === 2) {
