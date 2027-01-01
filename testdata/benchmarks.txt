@@ -1,5 +1,5 @@
 ============================================================================
-OmniBuf-ES Benchmark Suite (Node.js v26.15.1 / darwin-arm64 / Apple M1 Pro)
+OmniBuf-ES Benchmark Suite (Node.js v26.5.0 / darwin-arm64 / Apple M1 Pro)
 Workload: Canonical PeerUpdate (nested submessage, 4 neighbors, arrays, scalars)
 ============================================================================
 
@@ -7,64 +7,82 @@ Workload: Canonical PeerUpdate (nested submessage, 4 neighbors, arrays, scalars)
 
 | Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | Wire Size (B) | vs Baseline |
 |---|---:|---:|---:|---:|
-| OmniBuf |    670 ns | 1,493,409 | 366 | 1.00x (baseline) |
-| protobufjs |   1593 ns | 627,849 | 341 | 2.38x slower |
-| @bufbuild/protobuf (protobuf-es) |   2800 ns | 357,178 | 341 | 4.18x slower |
-| google-protobuf |   4154 ns | 240,703 | 341 | 6.20x slower |
-| @msgpack/msgpack |   4393 ns | 227,654 | 622 | 6.56x slower |
-| JSON |   1981 ns | 504,846 | 791 | 2.96x slower |
+| OmniBuf |    544 ns | 1,838,794 | 366 | 1.00x (baseline) |
+| protobufjs |   1224 ns | 816,981 | 341 | 2.25x slower |
+| @bufbuild/protobuf (protobuf-es) |   2160 ns | 463,026 | 341 | 3.97x slower |
+| google-protobuf |   4553 ns | 219,633 | 341 | 8.37x slower |
+| FlatBuffers |   3654 ns | 273,695 | 600 | 6.72x slower |
+| Cap'n Proto |  26584 ns | 37,617 | 560 | 48.88x slower |
+| Avro (Raw Binary) |   1107 ns | 903,496 | 309 | 2.04x slower |
+| @msgpack/msgpack |   3383 ns | 295,575 | 622 | 6.22x slower |
+| JSON |   1750 ns | 571,510 | 791 | 3.22x slower |
 
 ### 2. Full Message Decode Speed
 
 | Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | vs Baseline |
 |---|---:|---:|---:|
-| OmniBuf |    974 ns | 1,026,240 | 1.00x (baseline) |
-| protobufjs |   2220 ns | 450,422 | 2.28x slower |
-| @bufbuild/protobuf (protobuf-es) |   4128 ns | 242,238 | 4.24x slower |
-| google-protobuf |   3492 ns | 286,397 | 3.58x slower |
-| @msgpack/msgpack |   3482 ns | 287,157 | 3.57x slower |
-| JSON |   2391 ns | 418,185 | 2.45x slower |
+| OmniBuf |    758 ns | 1,318,406 | 1.00x (baseline) |
+| protobufjs |   1723 ns | 580,396 | 2.27x slower |
+| @bufbuild/protobuf (protobuf-es) |   3255 ns | 307,227 | 4.29x slower |
+| google-protobuf |   2837 ns | 352,438 | 3.74x slower |
+| FlatBuffers |   2084 ns | 479,749 | 2.75x slower |
+| Cap'n Proto |  26062 ns | 38,370 | 34.36x slower |
+| Avro (Raw Binary) |   1127 ns | 887,233 | 1.49x slower |
+| @msgpack/msgpack |   2674 ns | 373,917 | 3.53x slower |
+| JSON |   2237 ns | 447,030 | 2.95x slower |
 
 ### 3. Read a Single Nested Field
 
 | Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | vs Baseline |
 |---|---:|---:|---:|
-| OmniBuf |    406 ns | 2,462,595 | 1.00x (baseline) |
-| protobufjs |   1442 ns | 693,603 | 3.55x slower |
-| @bufbuild/protobuf (protobuf-es) |   3876 ns | 258,007 | 9.54x slower |
-| google-protobuf |   3345 ns | 298,910 | 8.24x slower |
-| @msgpack/msgpack |   3302 ns | 302,828 | 8.13x slower |
-| JSON |   2261 ns | 442,355 | 5.57x slower |
+| OmniBuf |    318 ns | 3,146,064 | 1.00x (baseline) |
+| protobufjs |   1133 ns | 882,357 | 3.57x slower |
+| @bufbuild/protobuf (protobuf-es) |   3018 ns | 331,360 | 9.49x slower |
+| google-protobuf |   2725 ns | 366,964 | 8.57x slower |
+| FlatBuffers |    114 ns | 8,770,892 | 2.79x faster |
+| Cap'n Proto |    112 ns | 8,923,294 | 2.84x faster |
+| Avro (Raw Binary) |    311 ns | 3,215,495 | 1.00x (baseline) |
+| @msgpack/msgpack |   2576 ns | 388,267 | 8.10x slower |
+| JSON |   2069 ns | 483,369 | 6.51x slower |
 
 ### 4. Selective Single-Field Mutation
 
 | Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | vs Baseline |
 |---|---:|---:|---:|
-| OmniBuf |   1706 ns | 586,205 | 1.00x (baseline) |
-| protobufjs |   3954 ns | 252,888 | 2.32x slower |
-| @bufbuild/protobuf (protobuf-es) |   7078 ns | 141,279 | 4.15x slower |
-| google-protobuf |   7625 ns | 131,154 | 4.47x slower |
-| @msgpack/msgpack |   8428 ns | 118,650 | 4.94x slower |
-| JSON |   3392 ns | 294,798 | 1.99x slower |
+| OmniBuf |   1349 ns | 741,182 | 1.00x (baseline) |
+| protobufjs |   3129 ns | 319,546 | 2.32x slower |
+| @bufbuild/protobuf (protobuf-es) |   5532 ns | 180,751 | 4.10x slower |
+| google-protobuf |   7304 ns | 136,906 | 5.41x slower |
+| FlatBuffers |   5523 ns | 181,069 | 4.09x slower |
+| Cap'n Proto |   2840 ns | 352,079 | 2.11x slower |
+| Avro (Raw Binary) |   2239 ns | 446,579 | 1.66x slower |
+| @msgpack/msgpack |   5964 ns | 167,668 | 4.42x slower |
+| JSON |   3102 ns | 322,373 | 2.30x slower |
 
 ### 5. Large Embedded Message Encode
 
 | Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | Wire Size (B) | vs Baseline |
 |---|---:|---:|---:|---:|
-| OmniBuf |   5184 ns | 192,914 | 39256 | 1.00x (baseline) |
-| protobufjs |  12814 ns | 78,042 | 39227 | 2.47x slower |
-| @bufbuild/protobuf (protobuf-es) |  20359 ns | 49,117 | 39227 | 3.93x slower |
-| google-protobuf |  11619 ns | 86,069 | 39227 | 2.24x slower |
-| @msgpack/msgpack | 115106 ns | 8,688 | 39504 | 22.21x slower |
-| JSON |  24681 ns | 40,516 | 39669 | 4.76x slower |
+| OmniBuf |   4745 ns | 210,751 | 39256 | 1.00x (baseline) |
+| protobufjs |  11679 ns | 85,624 | 39227 | 2.46x slower |
+| @bufbuild/protobuf (protobuf-es) |  18040 ns | 55,433 | 39227 | 3.80x slower |
+| google-protobuf |  11847 ns | 84,408 | 39227 | 2.50x slower |
+| FlatBuffers |   7834 ns | 127,657 | 39488 | 1.65x slower |
+| Cap'n Proto |  44086 ns | 22,683 | 39448 | 9.29x slower |
+| Avro (Raw Binary) |   9721 ns | 102,872 | 39191 | 2.05x slower |
+| @msgpack/msgpack |  89328 ns | 11,195 | 39504 | 18.83x slower |
+| JSON |  31989 ns | 31,261 | 39669 | 6.74x slower |
 
 ### 6. Embedded Message Growth
 
 | Codec / Operation | Latency (ns/op) | Throughput (ops/sec) | vs Baseline |
 |---|---:|---:|---:|
-| OmniBuf |   6824 ns | 146,547 | 1.00x (baseline) |
-| protobufjs |  24846 ns | 40,249 | 3.64x slower |
-| @bufbuild/protobuf (protobuf-es) |  33368 ns | 29,969 | 4.89x slower |
-| google-protobuf |  32076 ns | 31,176 | 4.70x slower |
-| @msgpack/msgpack | 107141 ns | 9,334 | 15.70x slower |
-| JSON |  27888 ns | 35,858 | 4.09x slower |
+| OmniBuf |   5744 ns | 174,085 | 1.00x (baseline) |
+| protobufjs |  19087 ns | 52,391 | 3.32x slower |
+| @bufbuild/protobuf (protobuf-es) |  27610 ns | 36,219 | 4.81x slower |
+| google-protobuf |  28439 ns | 35,163 | 4.95x slower |
+| FlatBuffers |  20135 ns | 49,665 | 3.51x slower |
+| Cap'n Proto | 178079 ns | 5,615 | 31.00x slower |
+| Avro (Raw Binary) |  15014 ns | 66,604 | 2.61x slower |
+| @msgpack/msgpack |  79641 ns | 12,556 | 13.86x slower |
+| JSON |  14936 ns | 66,954 | 2.60x slower |
