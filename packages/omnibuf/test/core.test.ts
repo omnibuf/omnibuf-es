@@ -618,19 +618,19 @@ describe('@omnibuf/core - Tier 2 (@bufbuild/protobuf DescMessage) & Tier 3 (Deco
     expect(parsed.$unknown?.[0]?.no).toBe(99);
     expect(parsed.$unknown?.[1]?.no).toBe(100);
 
-    // Re-serializing with toBinary() writes $unknown fields back by default
+    // Re-serializing with toBinary() omits $unknown fields by default
+    const reserializedDefault = toBinary(RouteAnnouncementSchema, parsed, {
+      deterministic: true,
+    });
+    expect(readString(reserializedDefault, 99)).toEqual(['', false]);
+
+    // writeUnknownFields: true writes $unknown fields back out
     const reserializedWithUnknown = toBinary(RouteAnnouncementSchema, parsed, {
       deterministic: true,
+      writeUnknownFields: true,
     });
     expect(readString(reserializedWithUnknown, 99)).toEqual(['future-extension-field', true]);
     expect(readUint(reserializedWithUnknown, 100)).toEqual([424242, true]);
-
-    // writeUnknownFields: false omits $unknown fields
-    const reserializedWithoutUnknown = toBinary(RouteAnnouncementSchema, parsed, {
-      deterministic: true,
-      writeUnknownFields: false,
-    });
-    expect(readString(reserializedWithoutUnknown, 99)).toEqual(['', false]);
 
     // 3. clone() and equals()
     const cloned = clone(RouteAnnouncementSchema, parsed);

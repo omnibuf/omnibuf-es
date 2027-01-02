@@ -75,15 +75,16 @@ export function create(schema: SchemaInput<object>, init?: Record<string, unknow
 }
 
 const DEFAULT_WRITE_OPTIONS: BinaryWriteOptions = {
-  writeUnknownFields: true,
+  writeUnknownFields: false,
 };
 
 /**
  * Serialize `message` into OmniBuf binary wire format (`Uint8Array`).
  * Modeled after `@bufbuild/protobuf` v2 `toBinary(schema, message, options?)`.
  *
- * By default (`writeUnknownFields: true`), any unrecognized fields stored in `message.$unknown`
- * are written back out to the wire.
+ * By default (`writeUnknownFields: false`), unknown fields are omitted to match
+ * `MessageSchema.encode()` and other OmniBuf runtimes; pass `{ writeUnknownFields: true }`
+ * to re-emit unrecognized fields stored in `message.$unknown`.
  */
 export function toBinary<T extends object>(
   schema: SchemaInput<T>,
@@ -96,7 +97,7 @@ export function toBinary<T extends object>(
     options === undefined
       ? DEFAULT_WRITE_OPTIONS
       : {
-          writeUnknownFields: true,
+          writeUnknownFields: false,
           ...options,
         },
   );
