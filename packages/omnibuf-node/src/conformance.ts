@@ -1959,6 +1959,7 @@ export function handleConformanceRequest(
           resp.omnibuf_payload = toBinary(desc, msg, {
             deterministic: true,
             selfDescribing: Boolean(req.self_describing),
+            writeUnknownFields: false,
           });
         } catch (err) {
           resp.serialize_error = err instanceof Error ? err.message : String(err);
